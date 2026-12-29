@@ -1,0 +1,338 @@
+// Auto summary pipeline — প্রতিটি খবরে "এক নজরে" সামারি।
+//
+// পদ্ধতি (default): extractive Bangla sentence-scoring। মূল লেখা থেকে বাক্য বেছে
+// নেওয়া হয়, নতুন বাক্য বানানো হয় না — তাই সংখ্যা/নাম/তারিখ হুবহু থাকে।
+//   - নিজের ৩ সাইট: পুরো bodyText থেকে।
+//   - বাইরের পত্রিকা: শুধু feed-এর summary/description থেকে (normalize-এ ঠিক হয়
+//     কোন text এখানে আসবে); পুরো লেখা scrape/feed-body থেকে সামারি নয়।
+//   - তথ্য কম হলে সামারি ছোট + limited=true ("সীমিত তথ্যের ভিত্তিতে")।
+//   - headline-এর পুনরাবৃত্তি ও duplicate বাক্য বাদ।
+//
+// ঐচ্ছিক উন্নত স্তর: Workers AI (env.AI binding)। admin toggle aiSummary
+// (default OFF) চালু থাকলেই কেবল AI call হয়; quota শেষ/ব্যর্থ/সংখ্যা-অমিল
+// হলে extractive fallback। Deploy ছাড়া AI চলবে না — local-এ আসল AI call
+// পরীক্ষা করা যায়নি (binding নেই), শুধু mock দিয়ে fallback পথ পরীক্ষা করা।
+// ফ্রি সীমা: Workers AI ১০,০০০ neurons/দিন (00:00 UTC reset; free plan-এ
+// শেষ হলে error, বিল নয়)। মডেলের বাংলা মান deploy-এর পর যাচাই করতে হবে।
+import { DISTRICTS } from "./config.js";
+
+export const AI_SUMMARY_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+// এক cron invocation / এক admin "all" regenerate-এ সর্বোচ্চ AI call —
+// neurons বাঁচাতে; বাকিগুলো extractive।
+export const AI_MAX_CALLS_PER_RUN = 5;
+
+const STOPWORDS = new Set([
+  "করে", "করেন", "করা", "করতে", "করেছে", "করেছেন", "হলো", "হয়েছে", "হয়েছেন", "হবে",
+  "হয়", "আছে", "ছিল", "ছিলেন", "থেকে", "জন্য", "নিয়ে", "বলে", "বলেন", "বলেছেন",
+  "এবং", "আর", "ও", "না", "কি", "কী", "এই", "সেই", "এক", "একটি", "দুই", "আজ", "কাল",
+  "পর", "মধ্যে", "সঙ্গে", "সাথে", "দিয়ে", "হয়ে", "যে", "তা", "তিনি", "তারা", "তাঁর",
+  "তার", "তাদের", "এ", "এর", "কে", "তে", "য়", "র", "খবর", "বাংলাদেশ", "হিসেবে",
+  "কাছে", "উপর", "নিচে", "আগে", "পরে", "এখন", "তখন", "যখন", "কিন্তু", "তবে", "যদি",
+  "নিজের", "নিজে", "সব", "সবার", "কোনো", "কোন", "যা", "যার", "যাকে", "এটা", "ওটা",
+  "আমি", "আমরা", "আপনি", "তুমি", "সে", "তো", "ই", "ওই", "এইসব", "বা", "অথবা",
+]);
+
+const MONTHS = ["জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই",
+  "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর", "বৈশাখ", "জ্যৈষ্ঠ", "আষাঢ়",
+  "শ্রাবণ", "ভাদ্র", "আশ্বিন", "কার্তিক", "অগ্রহায়ণ", "পৌষ", "মাঘ", "ফাল্গুন", "চৈত্র"];
+
+// \p{M} জরুরি: বাংলা কার/মাত্রা combining mark — বাদ গেলে শব্দ ভেঙে যায়
+export function normWords(text) {
+  return String(text || "").toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim().split(" ").filter(Boolean);
+}
+const contentWords = (text) =>
+  normWords(text).filter((w) => w.length >= 2 && !STOPWORDS.has(w));
+
+/**
+ * বাংলা বাক্য ভাগ: দাঁড়ি (।), ?, !, … ও বাক্য-শেষের period।
+ * দশমিক (২.৫), সংক্ষেপ (ড., মো., নং) ও ইংরেজি initial (U.S.) ভাঙা হয় না।
+ */
+export function splitSentences(text) {
+  let t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!t) return [];
+  const DOT = ""; // সুরক্ষিত period-এর placeholder
+  t = t
+    .replace(/([০-৯0-9])\.([০-৯0-9])/g, `$1${DOT}$2`)               // দশমিক/তারিখ
+    .replace(/(^|\s)(ড|মো|মুহা|নং|পৃ|খ্রি|এম|বি|সি|কে|জে)\.(?=\s)/g, `$1$2${DOT}`)
+    .replace(/\b([A-Za-z])\.(?=[A-Za-z]\.|\s+[A-Z])/g, `$1${DOT}`); // U.S. / J. Smith
+  const parts = t.match(/[^।?!…]+[।?!…]+["'”’)]*|[^।?!…]+$/g) || [];
+  return parts
+    .map((p) => p.split(DOT).join(".").trim())
+    .filter(Boolean);
+}
+
+// caption/credit/boilerplate বাক্য — সামারিতে যাবে না
+const JUNK_RE = [
+  /ছবি\s*[:：]/, /Wikimedia|CC BY|সংগৃহীত|ফাইল ছবি|প্রতীকী ছবি/i,
+  /আরও পড়ুন|আরো পড়ুন|বিস্তারিত পড়ুন|ক্লিক করুন|শেয়ার করুন|সাবস্ক্রাইব|বিজ্ঞাপন/,
+  /https?:\/\/|www\.|@[\w.-]+\.(com|net|org|bd)/i,
+  /^(সূত্র|তথ্যসূত্র|ট্যাগ|লেখক|প্রতিবেদক)\s*[:：]/,
+  /^(বামে|ডানে|বাম থেকে|ডান থেকে|উপরের ছবিতে|নিচের ছবিতে)\b/,
+  /appeared first on/i, /^\]/,
+];
+const SPEAKER_RE = /^(নিরব|শাহিন|মোহন|ইলিয়াস|জহির|হাসান|জিসান)\s*[:：]/; // প্রত্নালাপ আড্ডা
+
+function cleanSentence(raw) {
+  let s = raw.replace(/\s+/g, " ").trim();
+  s = s.replace(/^[০-৯0-9]{1,2}\s+(?=[\p{L}])/u, ""); // বিভাগ নম্বর "০১ শিরোনাম…"
+  s = s.replace(/\s+([।?!,])/g, "$1");
+  if (/(\.\.\.|…)\s*বিস্তারিত\s*[।?!]?$/.test(s))
+    s = s.replace(/\s*(\.\.\.|…)\s*বিস্তারিত\s*[।?!]?$/, "।");
+  return s;
+}
+
+function isUsable(s) {
+  if (s.length < 15) return false;
+  if (normWords(s).length < 3) return false;
+  if (/(…|\.\.\.)\s*[।?!]?$/.test(s)) return false; // কাটা/অসম্পূর্ণ বাক্য নয়
+  if (JUNK_RE.some((re) => re.test(s))) return false;
+  return true;
+}
+
+const containment = (a, b) => {
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const w of a) if (b.has(w)) shared++;
+  return shared / Math.min(a.size, b.size);
+};
+
+function scoreSentences(sentences, title, { crossSource = null } = {}) {
+  const freq = new Map();
+  const tokenSets = sentences.map((s) => new Set(contentWords(s)));
+  for (const set of tokenSets)
+    for (const w of set) freq.set(w, (freq.get(w) || 0) + 1);
+  const headline = new Set(contentWords(title));
+  const n = sentences.length;
+
+  return sentences.map((s, i) => {
+    const tokens = tokenSets[i];
+    let score = 0;
+    // শব্দ-ঘনত্ব: পুরো লেখায় বারবার আসা অর্থবহ শব্দ থাকলে ওজন
+    let density = 0;
+    for (const w of tokens) density += Math.log(1 + (freq.get(w) || 0));
+    score += tokens.size ? density / Math.sqrt(tokens.size) : 0;
+    // অবস্থান: শুরুর বাক্য (lead) বেশি গুরুত্বপূর্ণ
+    score += 1.4 / (1 + i * 0.18) + (i < 3 ? 0.5 : 0);
+    // headline-এর মূল শব্দ থাকলে প্রাসঙ্গিক
+    if (headline.size) score += containment(tokens, headline) * 1.1;
+    // সংখ্যা/তারিখ/টাকা/শতাংশ — মূল তথ্য
+    const numbers = s.match(/[০-৯0-9]+(?:[.,][০-৯0-9]+)?%?/g) || [];
+    score += Math.min(numbers.length, 4) * 0.45;
+    if (MONTHS.some((m) => s.includes(m))) score += 0.4;
+    if (/টাকা|শতাংশ|কোটি|লাখ|হাজার/.test(s)) score += 0.3;
+    // নাম-ইঙ্গিত: উদ্ধৃতি, ইংরেজি নাম, জেলা
+    if (/[‘“][^’”]{2,40}[’”]/.test(s)) score += 0.25;
+    if (/\b[A-Z][a-z]{2,}\b/.test(s)) score += 0.2;
+    if (DISTRICTS.some((d) => s.includes(d))) score += 0.25;
+    // cluster: অন্য পত্রিকার লেখাতেও মেলা শব্দ = যৌথ/মিলের পয়েন্ট
+    if (crossSource) {
+      let shared = 0;
+      for (const w of tokens) if ((crossSource.get(w) || 0) >= 2) shared++;
+      score += tokens.size ? (shared / tokens.size) * 1.6 : 0;
+    }
+    // দৈর্ঘ্য: খুব ছোট/খুব লম্বা (table row) বাক্যে জরিমানা
+    if (s.length < 35) score -= 0.5;
+    if (s.length > 220) score -= (s.length - 220) / 55;
+    if (s.length > 340) score -= 3; // table row / তালিকা গলে যাওয়া বাক্য
+    if (numbers.length >= 6) score -= 1.5;
+    if (/[?]$/.test(s)) score -= 1.4;         // প্রশ্ন/FAQ শিরোনাম
+    if (/[!]$/.test(s)) score -= 0.4;
+    if (SPEAKER_RE.test(s)) score -= 1.2;      // আড্ডা-সংলাপ
+    void n;
+    return { text: s, index: i, score, tokens };
+  });
+}
+
+/** MMR বাছাই: বেশি score আগে, ইতিমধ্যে বাছা বাক্যের সঙ্গে মিল থাকলে জরিমানা। */
+function pick(scored, count, already = []) {
+  const chosen = [];
+  const pool = [...scored];
+  while (chosen.length < count && pool.length) {
+    let best = null, bestVal = -Infinity;
+    for (const cand of pool) {
+      let redundancy = 0;
+      for (const prev of [...already, ...chosen])
+        redundancy = Math.max(redundancy, containment(cand.tokens, prev.tokens));
+      const val = cand.score - redundancy * 2.2;
+      if (val > bestVal) { bestVal = val; best = cand; }
+    }
+    chosen.push(best);
+    pool.splice(pool.indexOf(best), 1);
+  }
+  return chosen;
+}
+
+const byPosition = (a, b) => a.index - b.index;
+
+/**
+ * মূল extractive সামারি।
+ * @returns {{text:string, bullets:string[], limited:boolean, method:"extractive"}}
+ */
+export function summarizeText({ title = "", text = "", crossSource = null } = {}) {
+  const input = String(text || "").trim();
+  const headline = new Set(contentWords(title));
+  const cleaned = splitSentences(input).map(cleanSentence);
+  let sentences = cleaned.filter(isUsable);
+  if (!sentences.length) {
+    const truncated = cleaned.find((s) => s.length >= 25 &&
+      /(…|\.\.\.)\s*[।?!]?$/.test(s) && !JUNK_RE.some((re) => re.test(s)));
+    if (truncated)
+      return { text: truncated, bullets: [], limited: true, method: "extractive" };
+  }
+  // headline হুবহু/প্রায় হুবহু পুনরাবৃত্তি বাদ
+  sentences = sentences.filter((s) => {
+    const tokens = new Set(contentWords(s));
+    return !(headline.size && containment(tokens, headline) >= 0.8 &&
+      s.length <= String(title).length * 1.5);
+  });
+  // duplicate/প্রায়-duplicate বাক্য বাদ (আগেরটা থাকে)
+  const kept = [];
+  for (const s of sentences) {
+    const tokens = new Set(contentWords(s));
+    if (kept.some((k) => containment(tokens, k.tokens) >= 0.8)) continue;
+    kept.push({ text: s, tokens });
+  }
+  sentences = kept.map((k) => k.text);
+
+  if (!sentences.length)
+    return { text: "", bullets: [], limited: true, method: "extractive" };
+
+  const scored = scoreSentences(sentences, title, { crossSource });
+  const textCount = sentences.length >= 6 ? 3 : sentences.length >= 3 ? 2 : sentences.length;
+  const textPicks = pick(scored, textCount);
+  const rest = scored.filter((s) => !textPicks.includes(s));
+  // bullet-এ সংখ্যা/নাম-ওয়ালা বাক্য অগ্রাধিকার
+  for (const s of rest)
+    if (/[০-৯0-9]/.test(s.text)) s.score += 0.35;
+  const bulletPicks = pick(rest, Math.min(5, rest.length), textPicks);
+
+  const bullets = bulletPicks.sort(byPosition).map((s) => s.text);
+  const limited = input.length < 400 || bullets.length < 3;
+  return {
+    text: textPicks.sort(byPosition).map((s) => s.text).join(" "),
+    bullets,
+    limited,
+    method: "extractive",
+  };
+}
+
+/** story-র সামারি-ইনপুট: নিজের হলে bodyText, বাইরের হলে শুধু summary। */
+export function storySummaryInput(story) {
+  if (!story) return "";
+  return story.own ? (story.bodyText || story.summary || "") : (story.summary || "");
+}
+
+export function summarizeStory(story, inputOverride = null) {
+  const input = inputOverride != null ? inputOverride : storySummaryInput(story);
+  // CPU/সীমা: নিজের লম্বা লেখার প্রথম অংশই সামারির জন্য যথেষ্ট
+  const capped = String(input || "").slice(0, story && story.own ? 14000 : 1600);
+  return summarizeText({ title: story ? story.title : "", text: capped });
+}
+
+/** cluster যৌথ সামারি: সব পত্রিকার summary/autoSummary মিলিয়ে মিলের পয়েন্ট। */
+export function summarizeCluster(cluster, storiesById) {
+  const members = (cluster.storyIds || [])
+    .map((id) => storiesById.get(id)).filter(Boolean);
+  const parts = [];
+  const crossSource = new Map(); // শব্দ -> কয়টি পত্রিকার লেখায় আছে
+  for (const s of members) {
+    const fromSummary = s.autoSummary
+      ? [s.autoSummary.text, ...(s.autoSummary.bullets || [])].join(" ")
+      : "";
+    // নিজের খবরে summary caption-মেশানো হতে পারে — autoSummary-ই নেওয়া হয়;
+    // বাইরের খবরে summary/autoSummary-এর লম্বাটা (দুটো নিলে duplicate বাক্য)
+    const text = (s.own ? fromSummary
+      : (fromSummary.length > (s.summary || "").length ? fromSummary : s.summary || "")).trim();
+    if (text) parts.push(/[।?!…]$/.test(text) || /\.\.\.$/.test(text) ? text : text + "।");
+    for (const w of new Set(contentWords(`${s.title} ${text}`)))
+      crossSource.set(w, (crossSource.get(w) || 0) + 1);
+  }
+  const joined = parts.join(" ");
+  const summary = summarizeText({ title: cluster.title, text: joined, crossSource });
+  // বেশিরভাগ পত্রিকা headline-only হলে যৌথ তথ্যও সীমিত
+  const withText = members.filter((s) => (s.summary || "").trim()).length;
+  if (members.length && withText / members.length < 0.5) summary.limited = true;
+  return summary;
+}
+
+export function ensureStorySummary(story) {
+  if (story && !story.autoSummary) story.autoSummary = summarizeStory(story);
+  return story ? story.autoSummary : null;
+}
+
+export function ensureClusterSummary(cluster, storiesById) {
+  if (cluster && !cluster.autoSummary)
+    cluster.autoSummary = summarizeCluster(cluster, storiesById);
+  return cluster ? cluster.autoSummary : null;
+}
+
+/** ইনপুট বদলালে সামারি আবার তৈরি — hash মিললে cache-এরটাই থাকে। */
+export function summaryHash(str) {
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    h1 = Math.imul(h1 ^ s.charCodeAt(i), 0x01000193) >>> 0;
+    h2 = Math.imul(h2 + s.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+export const storySummaryHash = (story, inputOverride = null) =>
+  summaryHash(`${story ? story.title : ""}\n${inputOverride != null ? inputOverride : storySummaryInput(story)}`);
+
+// ---------- Workers AI ঐচ্ছিক স্তর (deploy + toggle ON ছাড়া চলবে না) ----------
+const BN_DIGITS = "০১২৩৪৫৬৭৮৯";
+const numbersIn = (text) =>
+  new Set((String(text || "").match(/[০-৯0-9]+(?:[.,][০-৯0-9]+)?/g) || [])
+    .map((n) => n.replace(/[০-৯]/g, (d) => String(BN_DIGITS.indexOf(d)))));
+
+/**
+ * AI সামারি চেষ্টা; যেকোনো ব্যর্থতায় null (caller extractive fallback নেবে)।
+ * যাচাই: output-এর প্রতিটি সংখ্যা মূল লেখায় থাকতে হবে — বানানো সংখ্যা হলে বাতিল।
+ */
+export async function summarizeWithAI(env, { title = "", text = "", own = false } = {}) {
+  if (!env || !env.AI || typeof env.AI.run !== "function") return null;
+  const source = String(text || "").slice(0, own ? 6000 : 1600).trim();
+  if (source.length < 200) return null; // সীমিত তথ্যে AI নয়, extractive-ই সৎ
+  const model = env.AI_SUMMARY_MODEL || AI_SUMMARY_MODEL;
+  let raw;
+  try {
+    const res = await env.AI.run(model, {
+      messages: [
+        { role: "system", content:
+          "তুমি বাংলা নিউজ সামারি লেখো। শুধু দেওয়া লেখার তথ্য ব্যবহার করবে, নতুন তথ্য/সংখ্যা/নাম যোগ করবে না। সংখ্যা, নাম, তারিখ হুবহু রাখবে। শুধু JSON দেবে: {\"text\":\"২-৩ লাইনের সামারি\",\"bullets\":[\"মূল পয়েন্ট\",...]} — bullets ৩-৫টি।" },
+        { role: "user", content: `শিরোনাম: ${title}\n\nলেখা:\n${source}` },
+      ],
+      max_tokens: 600,
+      temperature: 0.2,
+    });
+    raw = res && (res.response || res.choices?.[0]?.message?.content || "");
+  } catch {
+    return null; // quota শেষ/মডেল ব্যর্থ — extractive fallback
+  }
+  try {
+    const jsonText = String(raw).match(/\{[\s\S]*\}/)?.[0];
+    if (!jsonText) return null;
+    const parsed = JSON.parse(jsonText);
+    const textOut = String(parsed.text || "").trim();
+    const bullets = (Array.isArray(parsed.bullets) ? parsed.bullets : [])
+      .map((b) => String(b || "").trim()).filter(Boolean).slice(0, 5);
+    if (!textOut || textOut.length > 700 || bullets.length < 3) return null;
+    if (bullets.some((b) => b.length > 300)) return null;
+    const allowed = numbersIn(`${title} ${source}`);
+    for (const n of numbersIn(`${textOut} ${bullets.join(" ")}`))
+      if (!allowed.has(n)) return null; // বানানো সংখ্যা — বাতিল
+    return { text: textOut, bullets, limited: false, method: "workers-ai" };
+  } catch {
+    return null;
+  }
+}
+
+/** toggle ON + binding থাকলে AI, নাহলে/ব্যর্থ হলে extractive। */
+export async function summarizeStorySmart(env, aiEnabled, story, inputOverride = null) {
+  const extractive = summarizeStory(story, inputOverride);
+  if (!aiEnabled || extractive.limited) return { summary: extractive, aiUsed: false };
+  const input = inputOverride != null ? inputOverride : storySummaryInput(story);
+  const ai = await summarizeWithAI(env, { title: story.title, text: input, own: !!story.own });
+  return ai ? { summary: ai, aiUsed: true } : { summary: extractive, aiUsed: false };
+}

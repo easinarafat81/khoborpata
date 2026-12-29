@@ -1,0 +1,138 @@
+package com.khoborpata.app
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class NewsLogicTest {
+    private val json = """
+    {"generatedAt":"2026-12-29T08:45:00+06:00","configVersion":1,
+     "sources":[{"id":"a","name":"পত্রিকা ক","type":"external","enabled":true},
+                {"id":"b","name":"পত্রিকা খ","type":"external","enabled":true},
+                {"id":"off","name":"বন্ধ","type":"external","enabled":false}],
+     "stories":[
+       {"id":"1","sourceId":"a","sourceName":"পত্রিকা ক","title":"ঘন কুয়াশায় ফেরি বন্ধ","summary":"","imageUrl":"","url":"https://example.com/1","publishedAt":"2026-12-29T07:58:00+06:00","category":"জাতীয়","district":"রাজবাড়ী","own":false,"bodyText":""},
+       {"id":"2","sourceId":"b","sourceName":"পত্রিকা খ","title":"কুয়াশার কারণে ফেরি বন্ধ","summary":"সংক্ষেপ","imageUrl":"","url":"https://example.com/2","publishedAt":"2026-12-29T08:22:00+06:00","category":"জাতীয়","district":"রাজবাড়ী","own":false,"bodyText":""},
+       {"id":"3","sourceId":"off","sourceName":"বন্ধ","title":"বন্ধ source-এর খবর","summary":"","imageUrl":"","url":"","publishedAt":"2026-12-29T09:00:00+06:00","category":"খেলা","district":"","own":false,"bodyText":""},
+       {"id":"4","sourceId":"a","sourceName":"পত্রিকা ক","title":"ক্রিকেটে জয়","summary":"","imageUrl":"","url":"","publishedAt":"2026-12-29T08:30:00+06:00","category":"খেলা","district":"ঢাকা","own":false,"bodyText":""}],
+     "clusters":[{"id":"cl1","title":"ফেরি বন্ধ","storyIds":["1","2"],"firstAt":"2026-12-29T07:58:00+06:00","latestAt":"2026-12-29T08:22:00+06:00"}]}
+    """.trimIndent()
+
+    @Test fun parseFeed() {
+        val feed = FeedParser.parse(json)
+        assertEquals(3, feed.sources.size)
+        assertEquals(4, feed.stories.size)
+        assertEquals(1, feed.clusters.size)
+        assertEquals("পত্রিকা ক", feed.stories[0].sourceName)
+        assertTrue(feed.stories[1].epochMs > feed.stories[0].epochMs)
+    }
+
+    @Test fun visibleExcludesDisabledBlockedSourceAndKeyword() {
+        val feed = FeedParser.parse(json)
+        assertEquals(listOf("4", "2", "1"), NewsLogic.visible(feed, emptySet(), emptySet()).map { it.id })
+        assertEquals(listOf("4", "1"), NewsLogic.visible(feed, setOf("b"), emptySet()).map { it.id })
+        assertEquals(listOf("4"), NewsLogic.visible(feed, emptySet(), setOf("ফেরি")).map { it.id })
+    }
+
+    @Test fun clusterStoriesSortedByTime() {
+        val feed = FeedParser.parse(json)
+        val items = NewsLogic.clusterStories(feed, feed.clusters[0], setOf("1", "2", "4"))
+        assertEquals(listOf("1", "2"), items.map { it.id })
+        assertEquals("cl1", NewsLogic.clusterForStory(feed, "2")?.id)
+        assertNull(NewsLogic.clusterForStory(feed, "4"))
+    }
+
+    @Test fun compareSortAndWordDiff() {
+        val feed = FeedParser.parse(json)
+        val items = NewsLogic.clusterStories(feed, feed.clusters[0], setOf("1", "2"))
+        assertEquals(listOf("2", "1"), NewsLogic.sortCompare(items, "follow", setOf("b")).map { it.id })
+        assertEquals(listOf("1", "2"), NewsLogic.sortCompare(items, "time", setOf("b")).map { it.id })
+        val common = NewsLogic.commonWords(items)
+        assertTrue("ফেরি" in common && "বন্ধ" in common)
+        assertTrue("ঘন" in NewsLogic.uniqueWords(items[0], listOf(items[1])))
+    }
+
+    @Test fun forYouAndSearch() {
+        val feed = FeedParser.parse(json)
+        val vis = NewsLogic.visible(feed, emptySet(), emptySet())
+        val ranked = NewsLogic.forYou(vis, setOf("খেলা"), setOf("ঢাকা"), emptySet())
+        assertEquals("4", ranked.first().id)
+        assertEquals(2, NewsLogic.search(vis, "ফেরি").size)
+        assertEquals(1, NewsLogic.search(vis, "পত্রিকা খ").size)
+        assertEquals(64, DISTRICTS64.size)
+        assertEquals(15, CATEGORIES.size)
+    }
+}
+
+class UpdateAndRefreshTest {
+    @Test fun parseUpdateManifestFull() {
+        val m = AppUpdateLogic.parse(
+            """{"versionCode":3,"versionName":"1.2.0","apkUrl":"https://example.com/k.apk","notes":"নতুন সুবিধা","mandatory":true}""")
+        assertNotNull(m)
+        assertEquals(3, m!!.versionCode)
+        assertEquals("1.2.0", m.versionName)
+        assertTrue(m.mandatory)
+        assertTrue(AppUpdateLogic.isNewer(m, 2, "1.1.0"))
+        assertFalse(AppUpdateLogic.isNewer(m, 3, "1.2.0"))
+        assertFalse(AppUpdateLogic.isNewer(m, 4, "1.3.0"))
+    }
+
+    @Test fun parseUpdateManifestFlexible() {
+        // versionCode string, notes array, mandatory string, downloadUrl বিকল্প key
+        val m = AppUpdateLogic.parse(
+            """{"versionCode":"5","versionName":"2.0","downloadUrl":"https://example.com/a.apk","notes":["ক","খ"],"mandatory":"yes"}""")
+        assertNotNull(m)
+        assertEquals(5, m!!.versionCode)
+        assertTrue(m.notes.contains("ক") && m.notes.contains("খ"))
+        assertTrue(m.mandatory)
+    }
+
+    @Test fun parseUpdateManifestRejectsBad() {
+        assertNull(AppUpdateLogic.parse("not json"))
+        assertNull(AppUpdateLogic.parse("""{"versionCode":9}""")) // apkUrl নেই
+        assertNull(AppUpdateLogic.parse("""{"versionCode":9,"apkUrl":"http://example.com/a.apk"}""")) // https নয়
+        assertNull(AppUpdateLogic.parse("""{"apkUrl":"https://example.com/a.apk"}""")) // version নেই
+    }
+
+    @Test fun versionNameCompare() {
+        assertTrue(AppUpdateLogic.compareVersionNames("1.10.0", "1.9.9") > 0)
+        assertTrue(AppUpdateLogic.compareVersionNames("1.1.0", "1.1.0-mvp") == 0)
+        assertTrue(AppUpdateLogic.compareVersionNames("2.0", "1.9.9") > 0)
+        val m = AppUpdateManifest(0, "1.2.0", "https://example.com/a.apk", "", false)
+        assertTrue(AppUpdateLogic.isNewer(m, 2, "1.1.0"))
+        assertFalse(AppUpdateLogic.isNewer(m, 2, "1.2.0"))
+    }
+
+    @Test fun refreshIntervalLogic() {
+        assertEquals(5 * 60_000L, RefreshLogic.nextDelayMs(5))
+        assertEquals(15 * 60_000L, RefreshLogic.nextDelayMs(15))
+        assertEquals(30 * 60_000L, RefreshLogic.nextDelayMs(30))
+        assertEquals(-1L, RefreshLogic.nextDelayMs(0))
+        assertEquals(15, RefreshLogic.sanitize(7))
+        assertEquals(0, RefreshLogic.sanitize(0))
+        assertEquals("বন্ধ", RefreshLogic.label(0))
+        assertEquals("১৫ মিনিট", RefreshLogic.label(15))
+    }
+
+    @Test fun newStoryPillLogic() {
+        val feed = FeedParser.parse(
+            """{"generatedAt":"","configVersion":2,"sources":[],"stories":[
+              {"id":"1","sourceId":"a","sourceName":"ক","title":"t","summary":"","imageUrl":"","url":"","publishedAt":"","category":"","district":"","own":false,"bodyText":""},
+              {"id":"9","sourceId":"a","sourceName":"ক","title":"t2","summary":"","imageUrl":"","url":"","publishedAt":"","category":"","district":"","own":false,"bodyText":""}],
+              "clusters":[]}""")
+        assertEquals(1, RefreshLogic.newStoryCount(setOf("1", "2"), feed))
+        assertTrue(RefreshLogic.shouldShowPill(setOf("1"), feed, configChanged = false))
+        assertFalse(RefreshLogic.shouldShowPill(setOf("1", "9"), feed, configChanged = false))
+        assertFalse(RefreshLogic.shouldShowPill(setOf("1"), feed, configChanged = true))
+    }
+
+    @Test fun lastUpdatedAndAccent() {
+        val now = 1_000_000_000_000L
+        assertEquals("এখনো হালনাগাদ হয়নি", lastUpdatedLabel(0, now))
+        assertEquals("এইমাত্র হালনাগাদ", lastUpdatedLabel(now - 10_000, now))
+        assertEquals("৫ মিনিট আগে হালনাগাদ", lastUpdatedLabel(now - 5 * 60_000, now))
+        assertEquals("২ ঘণ্টা আগে হালনাগাদ", lastUpdatedLabel(now - 2 * 3600_000, now))
+        val idx = sourceAccentIndex("prothomalo", 6)
+        assertTrue(idx in 0..5)
+        assertEquals(idx, sourceAccentIndex("prothomalo", 6)) // স্থির
+    }
+}

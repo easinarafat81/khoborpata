@@ -1,0 +1,35 @@
+# খবরপাতা API — Cloudflare Worker (deploy এখনো হয়নি; নির্দেশ README-তে)
+# সিদ্ধান্ত (Easin, 29 Dec 2026): deploy হবে nsdnirob.93 অ্যাকাউন্টে।
+# শর্ত: ওই account-এর আগের Patrika Pro license Worker (patrika-pro-license) ও
+# অন্য Worker একদম ছোঁয়া যাবে না। এটি সম্পূর্ণ আলাদা নতুন Worker + আলাদা D1 + আলাদা KV।
+name = "khoborpata-api"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Cron: প্রতি ১৫ মিনিটে এক shard (~৪-৫ source); প্রতি source ~৪৫ মিনিটে একবার।
+# এক invocation-এ সব source নয় — Workers free CPU সীমার কারণে (README সতর্কতা)।
+[triggers]
+crons = ["*/15 * * * *"]
+
+# আলাদা নতুন D1 database (নাম: khoborpata-db) — database_id deploy ধাপে বসবে
+[[d1_databases]]
+binding = "DB"
+database_name = "khoborpata-db"
+database_id = "7ee1efaa-2760-4573-86c7-c3aaf16b9041"
+
+# আলাদা নতুন KV namespace (config cache-এর জায়গা) — id deploy ধাপে বসবে
+[[kv_namespaces]]
+binding = "CONFIG_KV"
+id = "4b8c92e57fa34ffb9f6800b606cfb853"
+
+# ঐচ্ছিক Workers AI binding (auto summary উন্নত স্তর)। Deploy ছাড়া চালু হবে না;
+# admin toggle aiSummary default OFF — ON না করলে কোনো AI call/neurons খরচ নয়।
+# ফ্রি সীমা ১০,০০০ neurons/দিন (00:00 UTC reset); শেষ/ব্যর্থ হলে extractive fallback।
+[ai]
+binding = "AI"
+
+# ADMIN_TOKEN এখানে লেখা যাবে না — secret হিসেবে বসবে:
+#   npx wrangler secret put ADMIN_TOKEN
+[vars]
+APP_NAME = "KhoborPata"
