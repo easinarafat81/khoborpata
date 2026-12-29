@@ -1,19 +1,25 @@
-# খবরপাতা Backend (MVP)
+# খবরপাতা Backend (v1.3.0)
 
 অল-ইন-ওয়ান বাংলা নিউজ অ্যাপের backend: RSS/Atom + Google News sitemap ingestion,
 normalize, duplicate বাদ, একই ঘটনার cluster, JSON API, admin panel।
-**Deploy এখনো হয়নি** — এটি শুধু local code + পরীক্ষা। বাইরের dependency নেই (Node 18+ / Cloudflare Workers)।
+**Deploy live** (২৯ ডিসেম্বর ২০২৬ থেকে): Cloudflare Worker `khoborpata-api`
+(nsdnirob.93 অ্যাকাউন্ট, workers.dev ঠিকানা `khoborpata-api.nsdnirob-93.workers.dev`),
+D1 `khoborpata-db`, ১৫ মিনিটের cron ingestion চলছে। অ্যাপের বর্তমান সংস্করণ
+v1.3.0 / versionCode 5; live update manifest-এ আগের প্রকাশিত 1.2.1 / code 4
+আছে (নতুন APK প্রকাশে admin API দিয়ে বদলাতে হবে)। বাইরের dependency নেই
+(Node 18+ / Cloudflare Workers)। এই repo-র বদল deploy না করা পর্যন্ত
+live-এ যায় না।
 
 ## সিদ্ধান্ত ও সীমানা (Easin, ২৯ ডিসেম্বর ২০২৬)
 
-- Deploy হবে **nsdnirob.93** অ্যাকাউন্টে (Cloudflare ও Firebase দুটোই), ফ্রি serverless:
-  Cloudflare Workers + D1/KV + cron; পরে Firebase Spark (Google login/FCM/user sync)।
+- Deploy **nsdnirob.93** অ্যাকাউন্টে (Cloudflare ও Firebase দুটোই), ফ্রি serverless:
+  Cloudflare Workers + D1/KV + cron; Firebase Spark (Google login চালু; FCM/user sync পরে)।
 - ওই Cloudflare account-এর আগের **Patrika Pro license Worker (`patrika-pro-license`) ও অন্য Worker
-  একদম ছোঁয়া যাবে না**। খবরপাতার জন্য আলাদা নতুন Worker **`khoborpata-api`**,
-  আলাদা D1 database **`khoborpata-db`**, আলাদা KV namespace।
-- Firebase-এ আগের **dorkarpata-forum** project-এ মেশানো যাবে না — আলাদা নতুন project হবে।
-- **Deploy ধাপে Easin-এর sign-in লাগতে পারে** (Cloudflare/Firebase login, wrangler auth)।
-  সেই ধাপ তাঁর অনুমতি/উপস্থিতি ছাড়া করা যাবে না।
+  একদম ছোঁয়া যাবে না**। খবরপাতার আলাদা Worker **`khoborpata-api`**,
+  আলাদা D1 database **`khoborpata-db`**, আলাদা KV namespace — সব তৈরি ও live।
+- Firebase-এ আগের **dorkarpata-forum** project-এ মেশানো হয়নি — খবরপাতার
+  আলাদা project আছে (Google sign-in চালু)।
+- **নতুন deploy-এ Easin-এর অনুমতি লাগবে**; sign-in লাগলে তাঁর উপস্থিতি ছাড়া করা যাবে না।
 - Copyright নিয়ম: বাইরের খবর শুধু headline + ছোট summary (≤২৮০ অক্ষর) + source + মূল লিংক।
   Feed-এ পুরো লেখা এলেও সংরক্ষণ/পরিবেশন হয় না (`bodyText` সবসময় null)।
   নিজের ৩ সাইটের লেখা পুরো (native reader)। BBC/DW licence ঝুঁকিতে বাদ।
@@ -35,31 +41,39 @@ node --test test/*.test.js  # unit test
 | `GET /api/config` | configVersion, ১৫ বিভাগ, ৬৪ জেলা, source তালিকা, breaking pin, mapping, **সর্বশেষ ingestion সময়, appUpdate manifest** |
 | `GET /api/app-update` | app update manifest `{versionCode, versionName, apkUrl, notes, mandatory}` + configVersion; `apkUrl: null` = update নেই |
 | `GET /api/home` | অ্যাপের Feed schema (generatedAt/sources/stories/clusters, slim story, breakingId) — ধীর নেটের জন্য হালকা |
-| `GET /api/latest?limit=&source=&district=` | সময় অনুযায়ী খবর |
+| `GET /api/latest?limit=&source=&district=&category=` | সময় অনুযায়ী খবর; district/category/source filter একসঙ্গে চলে, `total`সহ; limit সর্বোচ্চ ১০০। district একরূপ বানানে (রাঙ্গামাটি) |
 | `GET /api/categories/:id` | বিভাগের খবর (id: national, politics, economy, trade-customs, international, district, sports, entertainment, technology, education, jobs, health, religion, history-feature, video) |
 | `GET /api/story/:id` | খবরের detail; নিজের হলে পুরো `bodyText`, বাইরের হলে null + মূল লিংক; একই ঘটনার অন্য source |
 | `GET /api/cluster/:id` | তুলনা: প্রতিটি পত্রিকার headline/summary/সময়/মূল লিংক, timeline (প্রথম থেকে কত মিনিট পরে), মিলের শব্দ (`commonWords`), প্রতিটির আলাদা শব্দ (`uniqueWords`) |
 | `GET /api/sources` | source + health (শেষ সফল/ব্যর্থ, item সংখ্যা) |
 | `GET /api/search?q=` | headline/summary-তে খোঁজা |
 | `GET /admin` | static admin পাতা |
-| `GET/POST /api/admin/*` | token-protected (`Authorization: Bearer <ADMIN_TOKEN>`): source on/off, ব্রেকিং pin, takedown, বিভাগ mapping, push queue, **AI সামারি toggle + সামারি regenerate, app-update manifest** (`POST /api/admin/app-update`)। **প্রতিটি বদলে configVersion বাড়ে** |
+| `GET/POST/DELETE /api/admin/*` | token-protected (`Authorization: Bearer <ADMIN_TOKEN>`, constant-time তুলনা): source on/off, ব্রেকিং pin (`DELETE /api/admin/breaking`-এ pin মোছা), takedown, বিভাগ mapping (`DELETE /api/admin/category-mapping` `{raw}`-এ mapping মোছা + recategorize), push queue, **AI সামারি toggle + সামারি regenerate, app-update manifest** (`POST /api/admin/app-update`)। **প্রতিটি বদলে configVersion বাড়ে** |
+
+Public GET route-গুলোতে `ETag` থাকে; `If-None-Match` মিললে `304` (body নেই)।
+`/admin` পাতা ও অজানা route-এর 404-এ D1 state load হয় না। Admin পাতায়
+feed-এর মান `textContent` দিয়ে বসে (XSS নয়) আর token শুধু পাতার
+memory-তে থাকে (sessionStorage-এ নয়)।
 
 ## App update manifest ও config sync
 
 `GET /api/app-update` অ্যাপের version-check manifest দেয়:
 
 ```json
-{ "versionCode": 1, "versionName": "0.1.0-mvp", "apkUrl": null,
+{ "versionCode": 5, "versionName": "1.3.0", "apkUrl": null,
   "notes": "", "mandatory": false, "configVersion": 1 }
 ```
 
 - **অ্যাপের নিয়ম:** ইনস্টল করা `versionCode` manifest-এর চেয়ে কম **এবং**
   `apkUrl` non-null হলেই update দেখাবে (`mandatory: true` হলে জোর করে)।
   `apkUrl: null` হলে version যাই হোক, update নেই।
-- **Default সৎ অবস্থা:** ২৯ ডিসেম্বর ২০২৬-এ `android/app/build.gradle.kts`-এ
-  `versionCode = 1`, `versionName = "0.1.0-mvp"` — প্রকাশিত APK এখনো নেই,
-  তাই default `apkUrl: null` (বানানো update নয়)। Android version বাড়লে
-  (যেমন 1.1.0) manifest-এ **আসল** নতুন versionCode/versionName বসাতে হবে।
+- **Default সৎ অবস্থা:** অ্যাপের বর্তমান সংস্করণ v1.3.0 / versionCode 5,
+  তাই default manifest-ও 5 / "1.3.0", কিন্তু `apkUrl: null` — D1 meta
+  হারালেও বানানো update prompt যাবে না। উপরের উদাহরণ code-এর default
+  (D1 meta-তে manifest না থাকলে এটাই যায়); live manifest admin API দিয়ে
+  বসানো, ২৯ ডিসেম্বর ২০২৬-এ live-এ 1.2.1 / code 4 ছিল। নতুন APK
+  প্রকাশে manifest-এ **আসল** নতুন versionCode/versionName + https apkUrl
+  বসাতে হবে।
 - **configVersion-এর সঙ্গে সম্পর্ক:** admin manifest বদলালেই অন্য admin বদলের
   মতোই `configVersion` এক বাড়ে ও D1 `meta`-র `app_update` (JSON) সারিতে
   সংরক্ষিত হয়। তাই `/api/config` poll করা অ্যাপ version বদল টের পেয়ে
@@ -77,10 +91,10 @@ node --test test/*.test.js  # unit test
   অ্যাপ এটা দেখে বুঝবে; cron ingestion চললে এই সময় নিজে এগোয়।
 - `generatedAt`, `appUpdate` (উপরে), বিভাগ/জেলা/source তালিকা আগের মতোই।
 
-### নতুন APK প্রকাশের ধাপ (deploy-এর পর)
+### নতুন APK প্রকাশের ধাপ
 
-1. Android-এ `versionCode` আগের চেয়ে বাড়িয়ে (যেমন 1 → 2) ও `versionName`
-   মিলিয়ে (যেমন `"1.1.0"`) **একই signing key** দিয়ে signed APK বানানো —
+1. Android-এ `versionCode` আগের চেয়ে বাড়িয়ে (যেমন 5 → 6) ও `versionName`
+   মিলিয়ে (যেমন `"1.4.0"`) **একই signing key** দিয়ে signed APK বানানো —
    key বদলালে পুরোনো ইনস্টলের ওপর update বসবে না।
 2. APK এমন https জায়গায় রাখা যেখান থেকে login ছাড়া সরাসরি নামানো যায়
    (যেমন GitHub Release asset, Cloudflare R2 public bucket, নিজের hosting)।
@@ -90,10 +104,10 @@ node --test test/*.test.js  # unit test
    দেওয়া field-ই বদলায়):
 
    ```bash
-   curl -X POST https://<worker-host>/api/admin/app-update \
+   curl -X POST https://khoborpata-api.nsdnirob-93.workers.dev/api/admin/app-update \
      -H "Authorization: Bearer <ADMIN_TOKEN>" \
      -H "Content-Type: application/json" \
-     -d '{"versionCode":2,"versionName":"1.1.0","apkUrl":"https://…/khoborpata-1.1.0.apk","notes":"কী নতুন","mandatory":false}'
+     -d '{"versionCode":6,"versionName":"1.4.0","apkUrl":"https://…/khoborpata-1.4.0.apk","notes":"কী নতুন","mandatory":false}'
    ```
 
    যাচাই: `versionCode` ধনাত্মক পূর্ণসংখ্যা, `apkUrl` https হতে হবে
@@ -106,13 +120,11 @@ node --test test/*.test.js  # unit test
    পাঠালে prompt বন্ধ (versionCode থেকে গেলেও `apkUrl` null বলে update নেই)।
    `mandatory: true` শুধু সত্যিকারের জরুরি বদলে — ভুল manifest-এ অ্যাপ আটকে যেতে পারে।
 
-**Deploy-এর পর যা চালু হবে:** deploy + schema + `ADMIN_TOKEN` secret বসলে
-`/api/app-update` workers.dev ঠিকানায় default manifest (`apkUrl: null`)
-দেবে, admin POST দিয়ে manifest বদলানো যাবে, আর cron ingestion-এর প্রথম
-সফল shard-এর পর থেকে `/api/config`-এর `lastIngestionAt` ভরতে থাকবে।
-Deploy-এর আগে এ সব শুধু local dev server-এ (`ADMIN_TOKEN=local-test node dev/server.js`)।
-আগের তৈরি D1-তে `app_update` সারি না থাকলেও code default ব্যবহার করে;
-প্রথম admin বদলেই সারি তৈরি হয় (schema আবার চালানোও নিরাপদ, `INSERT OR IGNORE`)।
+**Live অবস্থা:** Worker, D1 schema, `ADMIN_TOKEN` secret ও cron ingestion
+সব চালু; `/api/config`-এর `lastIngestionAt` cron-এর সফল shard অনুযায়ী
+এগোয়। D1-তে `app_update` সারি না থাকলে code default manifest ব্যবহার
+করে; প্রথম admin বদলেই সারি তৈরি হয় (schema আবার চালানোও নিরাপদ,
+`INSERT OR IGNORE`)। Local পরীক্ষা: `ADMIN_TOKEN=local-test node dev/server.js`।
 
 ## Auto summary ("এক নজরে") — প্রতিটি খবরে
 
@@ -148,7 +160,7 @@ Deploy-এর আগে এ সব শুধু local dev server-এ (`ADMIN_TOK
   ingestion-এর description-ভিত্তিক সামারির চেয়ে কিছুটা ছোট হতে পারে)।
   `POST /api/admin/ai-summary` `{enabled: true|false}` — Workers AI toggle।
 
-### Workers AI ঐচ্ছিক স্তর (deploy ছাড়া চালু হবে না)
+### Workers AI ঐচ্ছিক স্তর (binding live, toggle default OFF)
 
 - `wrangler.toml`-এ `[ai] binding = "AI"` রাখা আছে; মডেল
   `@cf/meta/llama-3.3-70b-instruct-fp8-fast` (`AI_SUMMARY_MODEL` env দিয়ে বদলানো যায়)।
@@ -160,12 +172,13 @@ Deploy-এর আগে এ সব শুধু local dev server-এ (`ADMIN_TOK
 - **Quota শেষ/ব্যর্থ হলে extractive fallback।** AI output যাচাই হয়: প্রতিটি সংখ্যা
   মূল লেখায় না থাকলে (বানানো সংখ্যা) পুরো AI সামারি বাতিল হয়ে extractive বসে।
   সফল হলে `method: "workers-ai"`।
-- ⚠️ **আসল AI call local-এ পরীক্ষা করা হয়নি** (binding নেই; deploy + toggle ON লাগবে)।
+- ⚠️ **আসল AI call এখনো পরীক্ষা করা হয়নি** (toggle ON করা হয়নি)।
   Mock দিয়ে fallback/যাচাই পথ unit test-এ পরীক্ষা করা। মডেলের বাংলা মান ও আসল
-  neurons খরচ deploy-এর পর মেপে দেখতে হবে।
+  neurons খরচ toggle ON করার পর মেপে দেখতে হবে।
 
 Push: FCM এখনো যুক্ত নয় — admin push `push_queue`-তে `queued_fcm_pending` হিসেবে জমে/log হয়,
-পাঠানো হয়েছে বলে দাবি করা হয় না। Firebase project তৈরি হলে queue থেকে FCM পাঠানো যুক্ত হবে।
+পাঠানো হয়েছে বলে দাবি করা হয় না। Firebase project তৈরি আছে (Google login চালু);
+queue থেকে FCM পাঠানো পরে যুক্ত হবে।
 
 ## Source (audit v1 + ২৯ ডিসেম্বর ২০২৬ sitemap যাচাই)
 
@@ -183,39 +196,43 @@ Push: FCM এখনো যুক্ত নয় — admin push `push_queue`-ত
 ## Ingestion নকশা ও Workers ফ্রি সীমার সতর্কতা
 
 - Cron প্রতি ১৫ মিনিট, enabled source **৩ shard-এ ভাগ** — এক invocation-এ ~৪-৫ source,
-  প্রতি source ~৪৫ মিনিটে একবার। একবারে সব source টানা হয় না।
+  প্রতি source ~৪৫ মিনিটে একবার। একবারে সব source টানা হয় না। Shard ঘূর্ণন
+  সমান (epoch-এর ১৫-মিনিট খণ্ড ধরে ০,১,২,০…), আর কোন source কোন shard-এ তা
+  source id-র hash-এ স্থির — source on/off বা তালিকার ক্রমে ভাগ বদলায় না।
+- বিভাগ: শিরোনামে শক্তিশালী trade শব্দ (কাস্টমস/আমদানি/রপ্তানি/বন্দর/শুল্ক)
+  থাকলে trade-customs (raw বিভাগ যাই বলুক); বাকিটা শব্দ-সীমানা ও ওজনভিত্তিক
+  scoring (দলিল/গান্ধী জাতীয় substring ভুল নয়, একা "টাকা" অর্থনীতি নয়)।
+- জেলা: শিরোনামে জেলা/উপজেলা (৩০০+ উপজেলার অভিধান, দ্ব্যর্থক নাম বাদ) ->
+  URL path-এর জেলা slug -> summary; বানান একরূপ ("রাঙ্গামাটি")।
 - প্রতি source সর্বোচ্চ ৪০ item (নিজের ২০), XML সর্বোচ্চ ~৭ লাখ অক্ষর কেটে parse,
   timeout-এ একবার retry (403-এ নয়)।
 - ⚠️ **CPU সতর্কতা:** Cloudflare Workers free plan-এর CPU সীমা ঐতিহাসিকভাবে খুব কম (~10ms)।
   বড় XML parse/cluster সেই সীমায় আটকাতে পারে — shard + item/XML সীমা দিয়ে ঝুঁকি কমানো হয়েছে,
-  কিন্তু deploy-এর পর আসল CPU ব্যবহার মেপে দেখতে হবে। সীমা ছাড়ালে বিকল্প: shard আরও ছোট করা,
-  ingestion আলাদা করে (যেমন GitHub Actions থেকে D1-তে লেখা), বা Workers Paid — সিদ্ধান্ত তখনকার।
-  এই সতর্কতা না মেপে "ফ্রি-তে চলবেই" দাবি করা যাবে না।
-- D1 free সীমা (সারি পড়া/লেখা) ও KV সীমাও deploy-এর আগে বর্তমান হিসাব যাচাই করতে হবে।
+  live cron চলছে; CPU/row ব্যবহার মাঝে মাঝে মেপে দেখতে হবে। সীমা ছাড়ালে বিকল্প:
+  shard আরও ছোট করা, ingestion আলাদা করে (যেমন GitHub Actions থেকে D1-তে লেখা),
+  বা Workers Paid — সিদ্ধান্ত তখনকার।
+- D1 free সীমা (সারি পড়া/লেখা) ও KV সীমার হিসাবও মাঝে মাঝে যাচাই করতে হবে।
 
-## Deploy নির্দেশ (এখন করা হয়নি; Easin-এর sign-in লাগতে পারে)
+## Deploy (live; নতুন deploy Easin-এর অনুমতিতে)
+
+Worker `khoborpata-api`, D1 `khoborpata-db`, KV namespace ও `ADMIN_TOKEN`
+secret ইতিমধ্যে তৈরি ও live; id-গুলো `wrangler.toml`-এ বসানো আছে
+(Patrika-র Worker/সম্পদ ছোঁয়া যাবে না)। Code বদলের পর নতুন deploy:
 
 ```bash
-# 1) nsdnirob.93 অ্যাকাউন্টে login (Easin-এর sign-in লাগতে পারে)
-npx wrangler login
-# 2) আলাদা নতুন D1 + KV তৈরি (Patrika-র কিছু ছোঁয়া নয়)
-npx wrangler d1 create khoborpata-db
-npx wrangler kv namespace create CONFIG_KV
-# 3) পাওয়া id দুটো wrangler.toml-এর placeholder-এ বসানো
-# 4) schema চালানো
-npx wrangler d1 execute khoborpata-db --remote --file=schema.sql
-# 5) admin token secret (code-এ আসল secret কখনো নয়)
-npx wrangler secret put ADMIN_TOKEN
-# 6) deploy — নতুন Worker khoborpata-api (workers.dev subdomain)
-npx wrangler deploy
+# backend/ ফোল্ডার থেকে; nsdnirob.93 অ্যাকাউন্টে login থাকতে হবে
+node --test test/*.test.js   # আগে সব test pass যাচাই
+npx wrangler deploy          # একই Worker khoborpata-api হালনাগাদ হবে
+# schema বদলালে তবেই: npx wrangler d1 execute khoborpata-db --remote --file=schema.sql
 ```
 
-Firebase (পরে, আলাদা নতুন project — dorkarpata-forum নয়): Google login, FCM push, user sync।
-Spark free plan, card লাগে না; project তৈরিতে Easin-এর sign-in লাগতে পারে।
+Deploy-এর পর `/api/config`, `/api/home`, `/admin` খুলে যাচাই করতে হবে।
+Firebase: আলাদা project তৈরি, Google login চালু; FCM push ও user sync পরে।
 
 ## ফাইল
 
 - `src/config.js` — source/বিভাগ/জেলা/limit (sitemap প্রমাণসহ মন্তব্য)
+- `src/districts.js` — উপজেলা->জেলা অভিধান, URL slug, বানান একরূপ করা
 - `src/parse.js` — RSS/Atom + news sitemap parser
 - `src/normalize.js` — সময়/বিভাগ/জেলা/dedup/cluster/তুলনা তথ্য
 - `src/summary.js` — auto summary pipeline (extractive + ঐচ্ছিক Workers AI fallback)
@@ -226,4 +243,4 @@ Spark free plan, card লাগে না; project তৈরিতে Easin-এ�
 - `src/worker.js` — Cloudflare Worker entry (fetch + scheduled)
 - `dev/server.js` — local Node dev server
 - `scripts/ingest.mjs` — আসল ingestion করে `seed.json`
-- `schema.sql`, `wrangler.toml`, `test/backend.test.js`, `test/summary.test.js`, `seed.json`
+- `schema.sql`, `wrangler.toml`, `test/backend.test.js`, `test/summary.test.js`, `test/audit-fixes.test.js`, `seed.json`

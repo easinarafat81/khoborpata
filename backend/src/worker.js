@@ -1,7 +1,7 @@
 // Cloudflare Worker entry — deploy করা হয়নি; শুধু code। নির্দেশ README-তে।
 // Bindings: DB (D1), CONFIG_KV (KV, config cache-এর জায়গা), secret ADMIN_TOKEN।
-import { SOURCES } from "./config.js";
-import { handleRequest } from "./app.js";
+import { LIMITS, SOURCES } from "./config.js";
+import { handleRequest, isLightRequest } from "./app.js";
 import { currentShard, ingestSources, shardSources } from "./ingest.js";
 import { buildClusters } from "./normalize.js";
 import { AI_MAX_CALLS_PER_RUN, summarizeStorySmart } from "./summary.js";
@@ -9,6 +9,10 @@ import { d1Store, loadStateFromD1, saveIngestionToD1 } from "./store.js";
 
 export default {
   async fetch(request, env) {
+    // /admin পাতা ও 404-এর মতো হালকা route-এ D1 থেকে পুরো state
+    // টানা হয় না (audit #২৯)
+    if (isLightRequest(request))
+      return handleRequest(request, null, env);
     if (!env.DB)
       return new Response(JSON.stringify({ error: "d1-binding-missing", hint: "wrangler.toml-এ DB binding বসিয়ে schema.sql চালান (README)" }),
         { status: 503, headers: { "content-type": "application/json" } });
@@ -45,13 +49,22 @@ export default {
           if (aiUsed) s.autoSummary = summary;
         }
       }
-      // cluster সাম্প্রতিক সব খবর নিয়ে (নতুন + D1-তে থাকা)
-      const recent = [...stories, ...state.stories].filter(
-        (s) => s.publishedAt && Date.now() - Date.parse(s.publishedAt) < 48 * 3600_000
-      );
+      // Cluster প্রতিবার সব source-এর সাম্প্রতিক (৪৮ ঘণ্টা) খবর নিয়ে
+      // rebuild হয় — shard-এর খবর দিয়ে নয়। আগের slice(0, 300) আর
+      // shard-আগে ক্রমে বর্তমান shard-এর বাইরের পত্রিকার খবর কেটে
+      // যেত, আর saveIngestion পুরো clusters টেবিল মুছে নতুনটা বসায়
+      // বলে cluster ২ পত্রিকায় নেমে আসত/হারিয়ে যেত। এখন: নতুন +
+      // D1-র সব খবর, id দিয়ে dedupe (নতুনটাই থাকে), সময় অনুযায়ী
+      // সাজিয়ে সর্বোচ্চ clusterMaxStories — কোনো source-সীমা নেই।
+      const cutoff = Date.now() - LIMITS.clusterWindowHours * 3600_000;
       const seen = new Set(), merged = [];
-      for (const s of recent) if (!seen.has(s.id)) { seen.add(s.id); merged.push(s); }
-      const clusters = buildClusters(merged.slice(0, 300));
+      for (const s of [...stories, ...state.stories]) {
+        if (!s.publishedAt || Date.parse(s.publishedAt) < cutoff) continue;
+        if (seen.has(s.id)) continue;
+        seen.add(s.id); merged.push(s);
+      }
+      merged.sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
+      const clusters = buildClusters(merged.slice(0, LIMITS.clusterMaxStories));
       await saveIngestionToD1(env.DB, stories, health, clusters);
     })());
   },

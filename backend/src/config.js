@@ -89,14 +89,16 @@ export const SOURCES = [
   // BBC/DW licence ঝুঁকিতে বাদ (audit ৬.২) — config-এই নেই।
 ];
 
-// App update manifest-এর default। সৎ অবস্থা: 29 Dec 2026-এ
-// android/app/build.gradle.kts-এ versionCode=1, versionName="0.1.0-mvp" —
-// এখনো কোনো প্রকাশিত APK/update নেই, তাই apkUrl=null (অ্যাপ বুঝবে update নেই)।
-// Android version বাড়লে (যেমন 1.1.0) admin API দিয়ে আসল versionCode/
-// versionName + https apkUrl বসাতে হবে; এখানে বানানো update বসানো যাবে না।
+// App update manifest-এর default (D1 meta-তে manifest না থাকলে)।
+// সৎ অবস্থা (29 Dec 2026): backend live deploy হয়েছে, অ্যাপের বর্তমান
+// সংস্করণ v1.3.0 / versionCode 5; live manifest-এ আগের প্রকাশিত
+// 1.2.1 / code 4 আছে। Default-এ apkUrl=null রাখা হয়েছে যাতে D1 meta
+// হারালেও বানানো update prompt না যায় (apkUrl null = update নেই)।
+// নতুন APK প্রকাশে admin API দিয়ে আসল versionCode/versionName +
+// https apkUrl বসাতে হবে; এখানে বানানো update বসানো যাবে না।
 export const DEFAULT_APP_UPDATE = {
-  versionCode: 1,
-  versionName: "0.1.0-mvp",
+  versionCode: 5,
+  versionName: "1.3.0",
   apkUrl: null,
   notes: "",
   mandatory: false,
@@ -139,7 +141,7 @@ export function normalizeAppUpdate(input, base = DEFAULT_APP_UPDATE) {
 }
 
 export const USER_AGENT =
-  "KhoborPataBot/0.1 (Bangla news aggregator; headline+summary+link only; contact: easinarafat7star@gmail.com)";
+  "KhoborPataBot/1.3 (Bangla news aggregator; headline+summary+link only; contact: easinarafat7star@gmail.com)";
 
 export const LIMITS = {
   perSourceItems: 40,      // এক ingestion-এ প্রতি source সর্বোচ্চ item (CPU বাঁচাতে)
@@ -147,6 +149,7 @@ export const LIMITS = {
   maxXmlChars: 700_000,    // বড় feed/sitemap কেটে parse (অসম্পূর্ণ শেষ item বাদ পড়ে)
   summaryChars: 280,       // বাইরের খবরের summary সীমা (copyright)
   ownBodyChars: 20_000,    // নিজের লেখার plain-text সীমা
-  clusterWindowHours: 36,
+  clusterWindowHours: 48,  // একই ঘটনার জানালা: সব source-এর ৪৮ ঘণ্টার খবর একসঙ্গে cluster
+  clusterMaxStories: 800,  // cluster rebuild-এ সাম্প্রতিক সর্বোচ্চ story (D1 load-ও এই সীমা)
   fetchTimeoutMs: 15_000,
 };

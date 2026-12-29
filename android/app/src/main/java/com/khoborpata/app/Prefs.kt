@@ -50,6 +50,10 @@ class Prefs(context: Context) {
         val added = if (id in b) { b.remove(id); false } else { b.add(id); true }
         bookmarks = b; return added
     }
+    /** সংরক্ষিত/ইতিহাসের খবরের snapshot — feed থেকে সরে গেলেও হারাবে না। */
+    fun saveSnapshot(id: String, json: String) =
+        sp.edit().putString("snap_" + id, json).apply()
+    fun snapshot(id: String): String? = sp.getString("snap_" + id, null)
     fun cachedFeed(): String? = sp.getString("cachedFeed", null)
     fun cacheFeed(json: String) = sp.edit().putString("cachedFeed", json)
         .putLong("cachedFeedAt", System.currentTimeMillis()).apply()

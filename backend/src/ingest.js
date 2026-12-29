@@ -63,15 +63,30 @@ export async function ingestSource(source, { fetchImpl = fetch, overrides = {} }
   return { stories: [], health };
 }
 
-/** Cron shard: enabled source-গুলোকে ভাগ করে একবারে এক ভাগ।
- *  cron প্রতি ১৫ মিনিট, ৩ shard => প্রতি source ~৪৫ মিনিটে একবার, এক invocation-এ ~৪-৫ source। */
-export function shardSources(sources, shardIndex, totalShards = 3) {
-  return sources.filter((s) => s.enabled && s.url)
-    .filter((_, i) => i % totalShards === shardIndex % totalShards);
+/** Source-এর স্থির shard: id-র hash দিয়ে (audit #৩০)। তালিকার ক্রম বা
+ *  অন্য source on/off হলে কোনো source-এর shard বদলায় না — আগে index
+ *  দিয়ে ভাগ হতো বলে একটা source বন্ধ করলেই বাকিদের ভাগ সরে যেত। */
+export function sourceShard(sourceId, totalShards = 3) {
+  let h = 0x811c9dc5;
+  const id = String(sourceId || "");
+  for (let i = 0; i < id.length; i++)
+    h = Math.imul(h ^ id.charCodeAt(i), 0x01000193) >>> 0;
+  return h % totalShards;
 }
 
+/** Cron shard: enabled source-গুলোকে ভাগ করে একবারে এক ভাগ।
+ *  cron প্রতি ১৫ মিনিট, ৩ shard => প্রতি source ~৪৫ মিনিটে একবার। */
+export function shardSources(sources, shardIndex, totalShards = 3) {
+  const want = ((shardIndex % totalShards) + totalShards) % totalShards;
+  return sources.filter((s) => s.enabled && s.url)
+    .filter((s) => sourceShard(s.id, totalShards) === want);
+}
+
+/** এখন কোন shard চলবে: epoch থেকে ১৫-মিনিটের খণ্ড গুনে ঘূর্ণন, তাই
+ *  পরপর cron-এ ০,১,২,০,১,২… সমানভাবে ঘোরে (audit #৩০)। আগে
+ *  মিনিট/১৫ % ৩ ছিল — ঘণ্টায় ০,১,২,০ হয়ে shard ০ দ্বিগুণ ঘন চলত। */
 export function currentShard(now = new Date(), totalShards = 3) {
-  return Math.floor(now.getUTCMinutes() / 15) % totalShards;
+  return Math.floor(now.getTime() / (15 * 60_000)) % totalShards;
 }
 
 export async function ingestSources(sources, opts = {}) {

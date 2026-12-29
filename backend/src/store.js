@@ -1,5 +1,5 @@
 // State store: local memory (dev/test) ও Cloudflare D1 (Worker)।
-import { DEFAULT_APP_UPDATE, normalizeAppUpdate, SOURCES } from "./config.js";
+import { DEFAULT_APP_UPDATE, LIMITS, normalizeAppUpdate, SOURCES } from "./config.js";
 
 export function emptyState() {
   return {
@@ -46,7 +46,9 @@ export async function loadStateFromD1(db) {
   const [meta, sourceRows, storyRows, clusterRows, pushRows] = await Promise.all([
     db.prepare("SELECT key, value FROM meta").all(),
     db.prepare("SELECT * FROM sources").all(),
-    db.prepare("SELECT * FROM stories ORDER BY published_at DESC LIMIT 600").all(),
+    // সাম্প্রতিক সব source-এর খবর — cluster rebuild-এর জানালা (৪৮ ঘণ্টা)
+    // যেন load সীমায় কেটে না যায়, সীমা config-এর clusterMaxStories
+    db.prepare(`SELECT * FROM stories ORDER BY published_at DESC LIMIT ${LIMITS.clusterMaxStories}`).all(),
     db.prepare("SELECT * FROM clusters ORDER BY latest_at DESC LIMIT 100").all(),
     db.prepare("SELECT * FROM push_queue ORDER BY created_at DESC LIMIT 50").all(),
   ]);
@@ -100,7 +102,7 @@ export function d1Store(db) {
           .bind(change.storyId || ""));
       if (change.type === "takedown")
         stmts.push(db.prepare("UPDATE stories SET taken_down=? WHERE id=?").bind(change.takenDown ? 1 : 0, change.storyId));
-      if (change.type === "category-mapping") {
+      if (change.type === "category-mapping" || change.type === "category-mapping-delete") {
         stmts.push(db.prepare("INSERT INTO meta(key,value) VALUES('category_mappings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
           .bind(JSON.stringify(state.categoryMappings)));
         for (const s of state.stories)

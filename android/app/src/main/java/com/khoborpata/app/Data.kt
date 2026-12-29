@@ -21,7 +21,7 @@ data class Cluster(
     val id: String, val title: String, val storyIds: List<String>, val firstAt: String, val latestAt: String,
     val autoSummary: AutoSummary? = null
 )
-data class Feed(val generatedAt: String, val configVersion: Int, val sources: List<Source>, val stories: List<Story>, val clusters: List<Cluster>)
+data class Feed(val generatedAt: String, val configVersion: Int, val sources: List<Source>, val stories: List<Story>, val clusters: List<Cluster>, val breakingId: String = "")
 
 fun parseTime(s: String): Long = try {
     OffsetDateTime.parse(s).toInstant().toEpochMilli()
@@ -104,7 +104,7 @@ object FeedParser {
             if (ia != null) for (j in 0 until ia.length()) ids += ia.optString(j)
             clusters += Cluster(c.optString("id"), c.optString("title"), ids, c.optString("firstAt"), c.optString("latestAt"), parseAutoSummary(c))
         }
-        return Feed(o.optString("generatedAt"), o.optInt("configVersion", 1), sources, stories, clusters)
+        return Feed(o.optString("generatedAt"), o.optInt("configVersion", 1), sources, stories, clusters, if (o.isNull("breakingId")) "" else o.optString("breakingId"))
     }
 }
 
@@ -137,7 +137,7 @@ object NewsLogic {
         if (st.category in topics) s += 3
         if (st.district.isNotEmpty() && st.district in districts) s += 4
         if (st.sourceId in sources) s += 2
-        if (st.own) s += 1
+        // নিজের সাইটের পোস্টে বাড়তি সুবিধা নয় — সবার সঙ্গে সমানভাবে মিশবে
         return s
     }
 
@@ -145,7 +145,7 @@ object NewsLogic {
         st.district.isNotEmpty() && st.district in districts -> "তুমি ${st.district} follow করো"
         st.category in topics -> "তুমি ‘${st.category}’ বিষয় follow করো"
         st.sourceId in sources -> "তুমি ${st.sourceName} follow করো"
-        st.own -> "নিজের সাইট থেকে"
+        st.own -> "নিজের প্রকাশনা থেকে"
         else -> "সর্বশেষ খবর থেকে"
     }
 
@@ -185,7 +185,7 @@ val CATEGORIES = listOf(
 
 val DISTRICTS64 = listOf(
     "ঢাকা","গাজীপুর","নারায়ণগঞ্জ","টাঙ্গাইল","কিশোরগঞ্জ","মানিকগঞ্জ","মুন্সীগঞ্জ","নরসিংদী","ফরিদপুর","গোপালগঞ্জ","মাদারীপুর","রাজবাড়ী","শরীয়তপুর",
-    "চট্টগ্রাম","কক্সবাজার","কুমিল্লা","ফেনী","ব্রাহ্মণবাড়িয়া","রাঙামাটি","নোয়াখালী","চাঁদপুর","লক্ষ্মীপুর","খাগড়াছড়ি","বান্দরবান",
+    "চট্টগ্রাম","কক্সবাজার","কুমিল্লা","ফেনী","ব্রাহ্মণবাড়িয়া","রাঙ্গামাটি","নোয়াখালী","চাঁদপুর","লক্ষ্মীপুর","খাগড়াছড়ি","বান্দরবান",
     "খুলনা","যশোর","সাতক্ষীরা","বাগেরহাট","নড়াইল","চুয়াডাঙ্গা","কুষ্টিয়া","মাগুরা","ঝিনাইদহ","মেহেরপুর",
     "রাজশাহী","বগুড়া","পাবনা","সিরাজগঞ্জ","নাটোর","জয়পুরহাট","চাঁপাইনবাবগঞ্জ","নওগাঁ",
     "রংপুর","দিনাজপুর","গাইবান্ধা","কুড়িগ্রাম","লালমনিরহাট","নীলফামারী","পঞ্চগড়","ঠাকুরগাঁও",
@@ -197,7 +197,7 @@ val DISTRICTS64 = listOf(
 /** Backend category slug -> বাংলা নাম (seed/API দুটোতেই একই) */
 fun categoryBn(slug: String): String = when (slug) {
     "national" -> "জাতীয়"; "politics" -> "রাজনীতি"; "economy" -> "অর্থনীতি ও ব্যবসা"
-    "import-export-customs", "customs", "trade" -> "আমদানি-রপ্তানি ও কাস্টমস"
+    "trade-customs", "import-export-customs", "customs", "trade" -> "আমদানি-রপ্তানি ও কাস্টমস"
     "international" -> "আন্তর্জাতিক"; "district" -> "জেলা"; "sports" -> "খেলা"
     "entertainment" -> "বিনোদন"; "technology" -> "প্রযুক্তি"; "education" -> "শিক্ষা"
     "jobs" -> "চাকরি"; "health" -> "স্বাস্থ্য"; "religion" -> "ধর্ম"

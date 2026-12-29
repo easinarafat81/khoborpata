@@ -8,7 +8,7 @@ import java.net.URL
 import java.util.zip.GZIPInputStream
 
 /**
- * Backend (Cloudflare Workers) এলে BuildConfig.API_BASE_URL বসবে।
+ * Backend live: BuildConfig.API_BASE_URL = khoborpata-api Worker।
  * পথ: GET /api/home -> seed.json-এর একই schema-র Feed JSON।
  * ব্যর্থ হলে cache, তারপর assets/seed.json fallback।
  */
@@ -82,6 +82,21 @@ object Api {
      * {versionCode, versionName, apkUrl, notes, mandatory}।
      * না পেলে/ভুল হলে null — নীরব ব্যর্থতা, বানানো update নয়।
      */
+    /** একক খবরের পুরো তথ্য (নিজের সাইটের bodyTextসহ) — background thread। */
+    fun fetchStory(id: String): Story? {
+        val body = getText("/api/story/" + java.net.URLEncoder.encode(id, "UTF-8")) ?: return null
+        return try {
+            val feed = FeedParser.parse("{\"stories\":[" + body + "]}")
+            feed.stories.firstOrNull()
+        } catch (e: Exception) { null }
+    }
+
+    /** তালিকা route (/api/latest, /api/search) থেকে খবর — background thread। */
+    fun fetchStories(path: String): List<Story> {
+        val body = getText(path) ?: return emptyList()
+        return try { FeedParser.parse(body).stories } catch (e: Exception) { emptyList() }
+    }
+
     fun fetchUpdateManifest(): AppUpdateManifest? {
         val body = getText("/api/app-update") ?: return null
         return AppUpdateLogic.parse(body)

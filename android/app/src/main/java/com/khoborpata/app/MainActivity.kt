@@ -77,6 +77,9 @@ class MainActivity : Activity() {
     var appBarLogo: View? = null
     var appBarSubtitle: TextView? = null
     var collapsedDp = -1
+    var currentScroll: ScrollView? = null
+    val scrollPositions = mutableMapOf<String, Int>()
+    val fetchedKeys = mutableSetOf<String>()
     @Volatile var updateDownloadCancelled = false
     var pendingInstallFile: File? = null
     private val autoRefreshRunnable = Runnable {
@@ -214,7 +217,7 @@ class MainActivity : Activity() {
                         if (nowMs - lastOfflineSnackbarAt > 10 * 60 * 1000L) {
                             lastOfflineSnackbarAt = nowMs
                             snackbar(if (!Api.isConfigured())
-                            "অফলাইন তথ্য দেখাচ্ছে — backend এখনো চালু হয়নি"
+                            "অফলাইন তথ্য দেখাচ্ছে — সংযোগ পেলে হালনাগাদ হবে"
                             else "অফলাইন তথ্য দেখাচ্ছে — সর্বশেষ সংরক্ষিত খবর")
                         }
                     } else if (mode == RefreshMode.STARTUP && stack.lastOrNull() !is Screen.Browser) {
@@ -245,7 +248,7 @@ class MainActivity : Activity() {
 
     fun checkForUpdate(manual: Boolean) {
         if (!Api.isConfigured()) {
-            if (manual) snackbar("আপডেট যাচাই করা যায়নি — backend এখনো চালু হয়নি")
+            if (manual) snackbar("আপডেট যাচাই করা যায়নি — নেট সংযোগ দেখুন")
             return
         }
         thread {
@@ -365,6 +368,24 @@ class MainActivity : Activity() {
     fun go(screen: Screen) {
         if (stack.lastOrNull() is Screen.Browser && screen !is Screen.Browser) destroyWebView()
         stack.add(screen); render(forward = true)
+    }
+
+    /** বাড়তি খবর feed-এ মেশানো (id ধরে dedupe, নতুন তথ্য জেতে)। */
+    fun mergeStories(extra: List<Story>) {
+        if (extra.isEmpty()) return
+        val byId = feed.stories.associateBy { it.id }.toMutableMap()
+        extra.forEach { byId[it.id] = it }
+        feed = feed.copy(stories = byId.values.sortedByDescending { it.epochMs })
+    }
+
+    /** পাতা অনুযায়ী backend route থেকে বাড়তি খবর (একবারই, background-এ)। */
+    fun fetchMoreOnce(key: String, path: String) {
+        if (!Api.isConfigured() || key in fetchedKeys) return
+        fetchedKeys += key
+        thread {
+            val extra = Api.fetchStories(path)
+            if (extra.isNotEmpty()) runOnUiThread { mergeStories(extra); render() }
+        }
     }
 
     fun goTab(name: String) {
@@ -517,7 +538,20 @@ class MainActivity : Activity() {
     }
 
     // ---------- shell ----------
+    fun screenKey(screen: Screen): String = when (screen) {
+        is Screen.Tab -> "tab:" + screen.name
+        is Screen.Article -> "article:" + screen.storyId
+        is Screen.Compare -> "compare:" + screen.clusterId
+        is Screen.ListPage -> "list:" + screen.kind + ":" + screen.key
+        is Screen.Browser -> "browser"
+        is Screen.Onboarding -> "onboarding"
+        else -> screen.javaClass.simpleName
+    }
+
     fun render(forward: Boolean? = null) {
+        // আগের পাতার scroll অবস্থান ধরে রাখা — bookmark/follow-এ ওপরে লাফ নয়
+        val prevScreen = stack.lastOrNull()
+        if (prevScreen != null) currentScroll?.let { scrollPositions[screenKey(prevScreen)] = it.scrollY }
         closeSheet()
         root.removeAllViews()
         root.setBackgroundColor(t.background)
@@ -571,6 +605,9 @@ class MainActivity : Activity() {
                 }
             }
             scroll.addView(body)
+            currentScroll = scroll
+            val restoreY = if (forward == true) 0 else scrollPositions[screenKey(screen)] ?: 0
+            if (restoreY > 0) scroll.post { scroll.scrollTo(0, restoreY) }
             if (isOnboarding) {
                 content.addView(scroll)
                 pullLayout = null
@@ -857,8 +894,8 @@ class MainActivity : Activity() {
         groupHead("বিভাগ")
         CATEGORIES.forEach { cat -> item("tag", cat) { go(Screen.ListPage(cat, "category", cat)) } }
         groupHead("আমার জেলা")
-        val districts = if (prefs.followDistricts.isEmpty()) listOf("নোয়াখালী") else prefs.followDistricts.toList()
-        districts.forEach { d -> item("location", d) { go(Screen.ListPage(d + " জেলার খবর", "district", d)) } }
+        if (prefs.followDistricts.isEmpty()) item("location", "জেলা বাছাই করুন") { goTab("cats") }
+        else prefs.followDistricts.toList().forEach { d -> item("location", d) { go(Screen.ListPage(d + " জেলার খবর", "district", d)) } }
         item("grid", "সব জেলা দেখুন") { goTab("cats") }
         groupHead("পত্রিকা")
         feed.sources.filter { it.enabled }.forEach { s ->
@@ -993,7 +1030,7 @@ class MainActivity : Activity() {
         if (st.district.isNotEmpty()) {
             row.addView(u.bodySmall(" · " + st.district))
         }
-        if (st.own) row.addView(u.infoChip("নিজের সাইট", t.tertiaryContainer, t.tertiary).apply {
+        if (st.own) row.addView(u.infoChip("নিজের প্রকাশনা", t.tertiaryContainer, t.tertiary).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginStart = dp(Space.sm) }
@@ -1104,7 +1141,18 @@ class MainActivity : Activity() {
         return flow
     }
 
-    fun openArticle(id: String) { prefs.addHistory(id); go(Screen.Article(id)) }
+    fun snapshotJson(st: Story): String = org.json.JSONObject().apply {
+        put("id", st.id); put("sourceId", st.sourceId); put("sourceName", st.sourceName)
+        put("title", st.title); put("summary", st.summary); put("imageUrl", st.imageUrl)
+        put("url", st.url); put("publishedAt", st.publishedAt); put("district", st.district)
+        put("own", st.own)
+    }.toString()
+
+    fun openArticle(id: String) {
+        prefs.addHistory(id)
+        story(id)?.let { prefs.saveSnapshot(id, snapshotJson(it)) }
+        go(Screen.Article(id))
+    }
 
     /** মূল পত্রিকার পাতা অ্যাপের ভিতরে (in-app browser) — অপরিবর্তিত, বিজ্ঞাপনসহ। */
     fun openInApp(url: String, sourceName: String) {
@@ -1236,6 +1284,11 @@ class MainActivity : Activity() {
     }
 
     // ---------- Home ----------
+    // প্রফেশনাল নিউজপেপার কাঠামো (v1.3.0, Easin-এর নির্দেশ):
+    // ব্রেকিং -> সর্বশেষ (সবার উপরে) -> একই খবর slider -> তোমার জন্য (সব
+    // সাইট মিশিয়ে, নিজের সাইট আলাদা ব্লক নয়) -> জেলার খবর -> বিভাগভিত্তিক
+    // সেকশন -> পত্রিকা অনুযায়ী সারি -> সম্পাদকের বাছাই -> নিজের প্রকাশনার
+    // বিজ্ঞাপন কার্ড (লেবেলসহ, একটিই)।
     fun homeView(): LinearLayout {
         val u = ui
         val col = pageCol()
@@ -1246,9 +1299,13 @@ class MainActivity : Activity() {
                 "পত্রিকা follow / block") { go(Screen.SourcesManage) })
             return col
         }
+        val shown = mutableSetOf<String>()
+
         // ব্রেকিং strip
-        val breaking = feed.clusters.firstOrNull()
-            ?.let { cl -> NewsLogic.clusterStories(feed, cl, vis.map { it.id }.toSet()).lastOrNull() } ?: vis.first()
+        val breaking = vis.firstOrNull { it.id == feed.breakingId }
+            ?: feed.clusters.firstOrNull()
+                ?.let { cl -> NewsLogic.clusterStories(feed, cl, vis.map { it.id }.toSet()).lastOrNull() }
+            ?: vis.first()
         val strip = u.hbox().apply {
             background = u.cardBackground(t.secondaryContainer, Shape.lg, t.outlineVariant, t.secondary)
             u.applySoftShadow(this, 2f)
@@ -1270,12 +1327,44 @@ class MainActivity : Activity() {
         col.addView(u.spacer(Space.md))
         col.addView(feedStatusRow())
 
-        col.addView(u.sectionHead("তোমার জন্য", "সব দেখুন") { goTab("latest") })
-        val forYou = NewsLogic.forYou(vis, prefs.followTopics, prefs.followDistricts, prefs.followSources).take(4)
-        forYou.forEachIndexed { idx, st ->
-            col.addView(if (idx == 0) heroCard(st) else storyCard(st, showWhy = true))
+        // ১) সর্বশেষ — সবার উপরে (প্রধান খবর hero + তাজা তালিকা)
+        col.addView(u.sectionHead("সর্বশেষ", "সব দেখুন") { goTab("latest") })
+        val latest = vis.take(6)
+        latest.forEachIndexed { idx, st ->
+            col.addView(if (idx == 0) heroCard(st) else storyCard(st))
+            shown += st.id
         }
 
+        // ২) একই খবরে একাধিক পত্রিকা — swipe slider
+        val clusterItems = feed.clusters.mapNotNull { cl ->
+            val items = NewsLogic.clusterStories(feed, cl, vis.map { it.id }.toSet())
+            if (items.size > 1) cl to items else null
+        }
+        if (clusterItems.isNotEmpty()) {
+            col.addView(u.sectionHead("একই খবরে একাধিক পত্রিকা"))
+            col.addView(clusterSlider(clusterItems))
+        }
+
+        // ৩) তোমার জন্য — সব সাইট মিশিয়ে; নিজের পোস্ট সর্বোচ্চ একটি,
+        //    সর্বশেষে দেখানো খবর আবার নয়।
+        val forYou = NewsLogic.forYou(vis, prefs.followTopics, prefs.followDistricts, prefs.followSources)
+            .filter { it.id !in shown }
+        val forYouMixed = run {
+            val out = mutableListOf<Story>(); var ownCount = 0
+            for (st in forYou) {
+                if (st.own && ownCount >= 1) continue
+                if (st.own) ownCount++
+                out += st
+                if (out.size >= 4) break
+            }
+            out
+        }
+        if (forYouMixed.isNotEmpty()) {
+            col.addView(u.sectionHead("তোমার জন্য", "সব দেখুন") { goTab("latest") })
+            forYouMixed.forEach { st -> col.addView(storyCard(st, showWhy = true)); shown += st.id }
+        }
+
+        // ৪) জেলার খবর
         val myDistricts = prefs.followDistricts
         col.addView(u.sectionHead(
             if (myDistricts.isEmpty()) "জেলার খবর" else "তোমার জেলার খবর",
@@ -1286,88 +1375,70 @@ class MainActivity : Activity() {
                 go(Screen.ListPage(d + " জেলার খবর", "district", d))
             })
         }
-        val districtNews = vis.filter { it.district.isNotEmpty() && (myDistricts.isEmpty() || it.district in myDistricts) }
-        if (districtNews.isEmpty()) col.addView(u.emptyState("location", "জেলার খবর এখনো আসেনি",
-            "Backend চালু হলে জেলা অনুযায়ী খবর আসবে।"))
-        else districtNews.take(3).forEach { col.addView(storyCard(it)) }
+        val districtNews = vis.filter {
+            it.district.isNotEmpty() && (myDistricts.isEmpty() || it.district in myDistricts)
+        }
+        if (districtNews.isEmpty()) col.addView(u.emptyState("location", "এই জেলার খবর এখনো আসেনি",
+            "নতুন খবর এলে এখানে দেখাবে। অন্য জেলা বাছাই করে দেখতে পারো।"))
+        else districtNews.take(3).forEach { col.addView(storyCard(it)); shown += it.id }
 
-        // Cluster কার্ড
-        feed.clusters.forEach { cl ->
-            val items = NewsLogic.clusterStories(feed, cl, vis.map { it.id }.toSet())
-            if (items.size > 1) {
-                col.addView(u.sectionHead("একই খবরে একাধিক পত্রিকা"))
-                val card = u.filledCard().apply { layoutParams = u.lp(bottom = Space.md) }
-                val head = u.hbox()
-                head.addView(u.icon("compare", t.primary, 22).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(Space.sm) }
-                })
-                head.addView(u.infoChip("${bnNum(items.size)}টি পত্রিকা", t.primaryContainer, t.onPrimaryContainer))
-                head.addView(u.bodySmall("${formatTime(cl.firstAt)} থেকে"))
-                card.addView(head)
-                card.addView(u.categoryLabel("একই খবর, ভিন্ন পত্রিকা", t.primary).apply {
-                    layoutParams = u.lp(top = Space.md)
-                })
-                card.addView(u.titleMedium(cl.title).apply { layoutParams = u.lp(top = Space.sm) })
-                items.forEach { st ->
-                    val row = u.hbox().apply {
-                        minimumHeight = dp(52)
-                        setPadding(dp(Space.sm), dp(Space.sm), dp(Space.sm), dp(Space.sm))
-                        background = u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
-                        isClickable = true; isFocusable = true
-                        setOnClickListener { openArticle(st.id) }
-                    }
-                    row.addView(u.accentDot(u.sourceAccent(st.sourceId)))
-                    row.addView(u.sourceChip(st.sourceName, st.sourceId))
-                    row.addView(u.bodyMedium(st.title).apply {
-                        maxLines = 2; layoutParams = u.lp(w = 0, weight = 1f)
-                    })
-                    card.addView(row)
-                    card.addView(u.divider())
-                }
-                card.addView(u.tonalButton("সব পত্রিকায় তুলনা দেখুন", "compare") { go(Screen.Compare(cl.id)) }
-                    .apply { layoutParams = u.lp(top = Space.md) })
-                col.addView(card)
-            }
+        // ৫) বিভাগভিত্তিক সেকশন — যে বিভাগে খবর আছে, প্রধানগুলো আগে
+        val catOrder = listOf("জাতীয়", "রাজনীতি", "খেলা", "আন্তর্জাতিক", "অর্থনীতি ও ব্যবসা",
+            "জেলা", "বিনোদন", "প্রযুক্তি", "শিক্ষা", "চাকরি", "স্বাস্থ্য", "ইতিহাস ও ফিচার",
+            "আমদানি-রপ্তানি ও কাস্টমস", "ধর্ম", "ভিডিও")
+        var catSections = 0
+        for (cat in catOrder) {
+            if (catSections >= 6) break
+            val items = vis.filter { it.category == cat && it.id !in shown }.take(3)
+            if (items.size < 2) continue
+            col.addView(u.sectionHead(cat, "সব দেখুন") { go(Screen.ListPage(cat, "category", cat)) })
+            items.forEach { col.addView(storyCard(it)); shown += it.id }
+            catSections++
         }
 
-        col.addView(u.sectionHead("নিজের তিন সাইট"))
-        val ownRow = u.hbox()
-        listOf("dorkarpata" to "দরকারপাতা", "pratnalap" to "প্রত্নালাপ", "amdaniroptani" to "আমদানি রপ্তানি")
-            .forEachIndexed { idx, (id, name) ->
-                val count = vis.count { it.sourceId == id }
+        // ৬) পত্রিকা অনুযায়ী — সব connect করা সাইটের সারি (নিজেরসহ, একই সারিতে)
+        val activeSources = feed.sources.filter { s -> s.enabled && vis.any { it.sourceId == s.id } }
+        if (activeSources.isNotEmpty()) {
+            col.addView(u.sectionHead("পত্রিকা অনুযায়ী", "সব পত্রিকা") { go(Screen.SourcesManage) })
+            val row = u.hbox()
+            activeSources.forEach { s ->
+                val count = vis.count { it.sourceId == s.id }
                 val cell = u.vbox().apply {
                     gravity = Gravity.CENTER_HORIZONTAL
-                    background = u.cardBackground(t.primaryContainer, Shape.lg, t.outlineVariant, t.primary)
+                    background = u.cardBackground(t.surface, Shape.lg, t.outlineVariant, t.primary)
                     u.applySoftShadow(this, 2f)
-                    setPadding(dp(Space.sm), dp(Space.lg), dp(Space.sm), dp(Space.lg))
-                    minimumHeight = dp(88)
+                    setPadding(dp(Space.md), dp(Space.lg), dp(Space.md), dp(Space.lg))
+                    minimumHeight = dp(92)
                     isClickable = true; isFocusable = true
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        .apply { if (idx < 2) marginEnd = dp(Space.sm) }
-                    setOnClickListener { go(Screen.ListPage(name, "source", id)) }
+                    layoutParams = LinearLayout.LayoutParams(dp(118), ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { marginEnd = dp(Space.sm) }
+                    setOnClickListener { go(Screen.ListPage(s.name, "source", s.id)) }
                 }
-                cell.addView(u.icon("newspaper", t.onPrimaryContainer, 26).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+                cell.addView(u.text(s.name.take(1), Type.titleMedium, Color.WHITE, android.graphics.Typeface.BOLD).apply {
+                    gravity = Gravity.CENTER
+                    background = u.circle(u.sourceAccent(s.id))
+                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
                         gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(Space.sm)
                     }
                 })
-                cell.addView(u.titleSmall(name, t.onPrimaryContainer).apply { gravity = Gravity.CENTER })
-                cell.addView(u.bodySmall(
-                    if (count > 0) bnNum(count) + "টি লেখা" else "লেখা আসছে", t.onPrimaryContainer
-                ).apply { gravity = Gravity.CENTER })
-                ownRow.addView(cell)
+                cell.addView(u.titleSmall(s.name).apply { gravity = Gravity.CENTER; maxLines = 1 })
+                cell.addView(u.bodySmall(bnNum(count) + "টি খবর").apply { gravity = Gravity.CENTER })
+                if (s.type == "own") cell.addView(u.infoChip("নিজের প্রকাশনা", t.tertiaryContainer, t.tertiary)
+                    .apply { layoutParams = u.lp(top = Space.xs) })
+                row.addView(cell)
             }
-        col.addView(ownRow)
-        vis.filter { it.own }.take(3).forEach { col.addView(storyCard(it, filled = true).apply { layoutParams = u.lp(top = Space.md) }) }
+            col.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = u.lp(bottom = Space.md)
+                addView(row)
+            })
+        }
 
-        col.addView(u.sectionHead("সর্বশেষ", "সব দেখুন") { goTab("latest") })
-        vis.take(5).forEach { col.addView(storyCard(it)) }
-
+        // ৭) সম্পাদকের বাছাই (cluster-এ থাকা খবর আগে)
         col.addView(u.sectionHead("সম্পাদকের বাছাই"))
         val clusterIds = feed.clusters.flatMap { it.storyIds }.toSet()
         val picks = vis.sortedWith(
-            compareByDescending<Story> { it.id in clusterIds }
-                .thenByDescending { it.own }.thenByDescending { it.epochMs }
+            compareByDescending<Story> { it.id in clusterIds }.thenByDescending { it.epochMs }
         ).take(3)
         val rankCard = u.outlinedCard().apply { layoutParams = u.lp(bottom = Space.md) }
         picks.forEachIndexed { idx, st -> rankCard.addView(rankedRow(idx + 1, st, idx == picks.lastIndex)) }
@@ -1375,11 +1446,123 @@ class MainActivity : Activity() {
         col.addView(u.bodySmall("সবচেয়ে পড়া তালিকা পাঠকের পড়ার হিসাব জমলে এখানে আসবে — বানানো সংখ্যা দেখানো হয় না।").apply {
             gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.sm, bottom = Space.md)
         })
+
+        // ৮) নিজের প্রকাশনার বিজ্ঞাপন কার্ড — লেবেলসহ একটিই, আলাদা ব্লক নয়
+        vis.firstOrNull { it.own }?.let { own ->
+            val ad = u.vbox(Space.lg).apply {
+                background = u.cardBackground(t.tertiaryContainer, Shape.lg, t.outlineVariant, t.tertiary)
+                u.applySoftShadow(this, 2f)
+                isClickable = true; isFocusable = true
+                layoutParams = u.lp(top = Space.md, bottom = Space.md)
+                setOnClickListener { openArticle(own.id) }
+                u.addPressFeedback(this)
+            }
+            val adHead = u.hbox()
+            adHead.addView(u.infoChip("বিজ্ঞাপন", t.tertiary, Color.WHITE))
+            adHead.addView(u.bodySmall("নিজের প্রকাশনা · ${own.sourceName}"))
+            ad.addView(adHead)
+            ad.addView(u.titleMedium(own.title).apply { layoutParams = u.lp(top = Space.md) })
+            val adSummary = own.autoSummary?.text?.ifBlank { own.summary } ?: own.summary
+            if (adSummary.isNotEmpty()) ad.addView(u.bodyMedium(adSummary, t.onSurfaceVariant).apply {
+                maxLines = 2; layoutParams = u.lp(top = Space.sm)
+            })
+            col.addView(ad)
+        }
         return col
+    }
+
+    /** একই খবরের cluster slider: swipe-এ পরের cluster, dot indicator + সংখ্যা। */
+    fun clusterSlider(clusterItems: List<Pair<Cluster, List<Story>>>): LinearLayout {
+        val u = ui
+        val wrap = u.vbox().apply { layoutParams = u.lp(bottom = Space.md) }
+        val screenW = resources.displayMetrics.widthPixels
+        val pageW = screenW - dp(Space.screenPadding * 2) - dp(28) // পাশে পরের কার্ডের আভাস
+        val row = u.hbox()
+        clusterItems.forEachIndexed { idx, (cl, items) ->
+            val card = u.filledCard().apply {
+                layoutParams = LinearLayout.LayoutParams(pageW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { if (idx < clusterItems.lastIndex) marginEnd = dp(Space.md) }
+            }
+            val head = u.hbox()
+            head.addView(u.icon("compare", t.primary, 22).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(Space.sm) }
+            })
+            head.addView(u.infoChip("${bnNum(items.size)}টি পত্রিকা", t.primaryContainer, t.onPrimaryContainer))
+            head.addView(u.bodySmall("${formatTime(cl.firstAt)} থেকে"))
+            card.addView(head)
+            card.addView(u.categoryLabel("একই খবর, ভিন্ন পত্রিকা", t.primary).apply {
+                layoutParams = u.lp(top = Space.md)
+            })
+            card.addView(u.titleMedium(cl.title).apply { layoutParams = u.lp(top = Space.sm) })
+            cl.autoSummary?.text?.takeIf { it.isNotBlank() }?.let { sum ->
+                card.addView(u.bodyMedium(sum, t.onSurfaceVariant).apply {
+                    maxLines = 2; layoutParams = u.lp(top = Space.sm)
+                })
+            }
+            // সব পত্রিকার নামের সারি — কারা কারা দিয়েছে এক নজরে
+            card.addView(chipScroll(items.map { it.sourceName }, { false }) { name ->
+                items.firstOrNull { it.sourceName == name }?.let { openArticle(it.id) }
+            }.apply { layoutParams = u.lp(top = Space.md) })
+            items.take(3).forEach { st ->
+                val r = u.hbox().apply {
+                    minimumHeight = dp(48)
+                    setPadding(dp(Space.sm), dp(Space.sm), dp(Space.sm), dp(Space.sm))
+                    background = u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
+                    isClickable = true; isFocusable = true
+                    setOnClickListener { openArticle(st.id) }
+                }
+                r.addView(u.accentDot(u.sourceAccent(st.sourceId)))
+                r.addView(u.sourceChip(st.sourceName, st.sourceId))
+                r.addView(u.bodyMedium(st.title).apply {
+                    maxLines = 2; layoutParams = u.lp(w = 0, weight = 1f)
+                })
+                card.addView(r)
+                card.addView(u.divider())
+            }
+            if (items.size > 3) card.addView(u.bodySmall(
+                "আরও ${bnNum(items.size - 3)}টি পত্রিকা এই খবর দিয়েছে").apply {
+                layoutParams = u.lp(top = Space.sm)
+            })
+            card.addView(u.tonalButton("সব পত্রিকায় তুলনা দেখুন", "compare") { go(Screen.Compare(cl.id)) }
+                .apply { layoutParams = u.lp(top = Space.md) })
+            row.addView(card)
+        }
+        val dots = u.hbox().apply {
+            gravity = Gravity.CENTER
+            layoutParams = u.lp(top = Space.md)
+        }
+        val counter = u.bodySmall("").apply { gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.xs) }
+        fun paintDots(page: Int) {
+            dots.removeAllViews()
+            clusterItems.indices.forEach { i ->
+                dots.addView(View(this).apply {
+                    background = u.circle(if (i == page) t.primary else t.outlineVariant)
+                    layoutParams = LinearLayout.LayoutParams(dp(if (i == page) 22 else 8), dp(8))
+                        .apply { marginEnd = dp(6) }
+                })
+            }
+            counter.text = "${bnNum(page + 1)} / ${bnNum(clusterItems.size)}"
+        }
+        paintDots(0)
+        val scroller = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row)
+            setOnScrollChangeListener { _, x, _, _, _ ->
+                val page = ((x + pageW / 2) / (pageW + dp(Space.md))).coerceIn(0, clusterItems.lastIndex)
+                paintDots(page)
+            }
+        }
+        wrap.addView(scroller)
+        if (clusterItems.size > 1) {
+            wrap.addView(dots)
+            wrap.addView(counter)
+        }
+        return wrap
     }
 
     // ---------- Latest / Cats / Saved / My ----------
     fun latestView(): LinearLayout {
+        fetchMoreOnce("latest100", "/api/latest?limit=100")
         val u = ui
         val col = pageCol()
         col.addView(u.headlineMedium("সর্বশেষ খবর").apply { layoutParams = u.lp(bottom = Space.md) })
@@ -1496,7 +1679,11 @@ class MainActivity : Activity() {
         val u = ui
         val col = pageCol()
         col.addView(u.headlineMedium("সংরক্ষিত").apply { layoutParams = u.lp(bottom = Space.lg) })
-        val saved = prefs.bookmarks.mapNotNull { story(it) }
+        val saved = prefs.bookmarks.mapNotNull { id ->
+            story(id) ?: prefs.snapshot(id)?.let { snap ->
+                runCatching { FeedParser.parse("{\"stories\":[" + snap + "]}").stories.firstOrNull() }.getOrNull()
+            }
+        }.sortedByDescending { it.epochMs }
         if (saved.isEmpty()) col.addView(u.emptyState("bookmark", "কোনো খবর সংরক্ষিত নেই",
             "খবরের কার্ডে bookmark আইকনে চাপ দিলে এখানে জমবে।", "হোমে যান") { goTab("home") })
         else saved.forEach { col.addView(storyCard(it)) }
@@ -1505,7 +1692,11 @@ class MainActivity : Activity() {
             if (prefs.history.isEmpty()) null else "মুছে ফেলুন") {
             prefs.history = emptyList(); render(); snackbar("ইতিহাস মোছা হয়েছে")
         })
-        val hist = prefs.history.mapNotNull { story(it) }
+        val hist = prefs.history.mapNotNull { id ->
+            story(id) ?: prefs.snapshot(id)?.let { snap ->
+                runCatching { FeedParser.parse("{\"stories\":[" + snap + "]}").stories.firstOrNull() }.getOrNull()
+            }
+        }
         if (hist.isEmpty()) col.addView(u.emptyState("history", "এখনো কোনো খবর পড়া হয়নি",
             "যে খবর পড়বে, তা এখানে ইতিহাসে থাকবে।"))
         else hist.forEach { col.addView(storyCard(it, filled = true)) }
@@ -1792,7 +1983,7 @@ class MainActivity : Activity() {
             resultsBox.removeAllViews()
             val results = NewsLogic.search(visible(), searchQuery)
             resultsBox.addView(u.labelMedium(
-                if (searchQuery.isBlank()) "সব খবর" else "‘$searchQuery’ — ${bnNum(results.size)}টি ফল",
+                if (searchQuery.isBlank()) "সাম্প্রতিক খবর" else "‘$searchQuery’ — ${bnNum(results.size)}টি ফল",
                 t.primary
             ).apply { layoutParams = u.lp(top = Space.lg, bottom = Space.md) })
             if (results.isEmpty()) resultsBox.addView(u.emptyState("search", "কিছু পাওয়া যায়নি",
@@ -1801,6 +1992,20 @@ class MainActivity : Activity() {
         }
         col.addView(searchBar("খবর, পত্রিকা, জেলা বা বিষয় লিখুন", searchQuery) { q ->
             searchQuery = q; fillResults()
+            if (q.trim().length >= 2) {
+                val key = "search:" + q.trim()
+                if (key !in fetchedKeys) {
+                    fetchedKeys += key
+                    thread {
+                        val extra = Api.fetchStories("/api/search?q=" +
+                            java.net.URLEncoder.encode(q.trim(), "UTF-8"))
+                        if (extra.isNotEmpty()) runOnUiThread {
+                            mergeStories(extra)
+                            if (stack.lastOrNull() is Screen.Search) render()
+                        }
+                    }
+                }
+            }
         })
         col.addView(resultsBox)
         fillResults()
@@ -1808,6 +2013,7 @@ class MainActivity : Activity() {
     }
 
     fun listPageView(screen: Screen.ListPage): LinearLayout {
+        fetchMoreOnce("latest100", "/api/latest?limit=100")
         val u = ui
         val col = pageCol()
         col.addView(u.headlineMedium(screen.title).apply { layoutParams = u.lp(bottom = Space.lg) })
@@ -1843,12 +2049,16 @@ class MainActivity : Activity() {
                     prefs.followSources = set; render()
                 } else u.filledButton("follow করুন", "plus") {
                     val set = prefs.followSources; set.add(screen.key)
-                    prefs.followSources = set; render()
+                    prefs.followSources = set
+                    val bs = prefs.blockedSources; bs.remove(screen.key); prefs.blockedSources = bs
+                    render()
                 }
                 row.addView(followBtn.apply { layoutParams = u.lp(w = 0, weight = 1f, end = Space.sm) })
                 row.addView(u.outlinedButton(if (blocked) "block তুলুন" else "block করুন", "block") {
                     val set = prefs.blockedSources; if (blocked) set.remove(screen.key) else set.add(screen.key)
-                    prefs.blockedSources = set; render()
+                    prefs.blockedSources = set
+                    if (!blocked) { val fs = prefs.followSources; fs.remove(screen.key); prefs.followSources = fs }
+                    render()
                     snackbar(if (blocked) "Block তোলা হয়েছে" else "পত্রিকা block করা হয়েছে")
                 }.apply { layoutParams = u.lp(w = 0, weight = 1f) })
                 col.addView(row)
@@ -1863,7 +2073,7 @@ class MainActivity : Activity() {
             }
         }
         if (list.isEmpty()) col.addView(u.emptyState("newspaper", "এখানে এখনো খবর নেই",
-            "Backend চালু হলে নিয়মিত খবর আসবে।"))
+            "নতুন খবর এলে এখানে দেখাবে।"))
         else list.forEach { col.addView(storyCard(it)) }
         return col
     }
@@ -1924,13 +2134,45 @@ class MainActivity : Activity() {
             meta.addView(u.bodySmall(st.district))
         }
         col.addView(meta)
+        // স্বয়ংক্রিয় disclaimer: খবরটি কার লেখা, খবরপাতা লেখক নয়
+        val disclaimer = u.hbox().apply {
+            background = u.shape(t.secondaryContainer, Shape.md, t.outlineVariant)
+            setPadding(dp(Space.md), dp(Space.sm), dp(Space.md), dp(Space.sm))
+            layoutParams = u.lp(top = Space.md)
+        }
+        disclaimer.addView(u.icon("info", t.onSecondaryContainer, 18).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(Space.sm) }
+        })
+        disclaimer.addView(u.bodySmall(
+            if (st.own) "এটি নিজের প্রকাশনা ${st.sourceName}-এর লেখা — খবরপাতা অ্যাপে পড়ছেন।"
+            else "এই খবরটি আমাদের লেখা নয় — মূল প্রকাশক ${st.sourceName}। খবরপাতা শুধু সংগ্রহ করে দেখাচ্ছে।",
+            t.onSecondaryContainer
+        ).apply { layoutParams = u.lp(w = 0, weight = 1f) })
+        col.addView(disclaimer)
         col.addView(u.headlineMedium(st.title).apply { layoutParams = u.lp(top = Space.md) })
         col.addView(u.bodySmall(formatTime(st.publishedAt)).apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
         st.autoSummary?.let { col.addView(autoSummaryCard(it)) }
         if (prefs.imagesOn && st.imageUrl.isNotEmpty()) col.addView(imageBox(st, 220))
 
         if (st.own) {
-            // Native reader — নিজের তিন সাইটের পুরো লেখা
+            // Native reader — নিজের সাইটের পুরো লেখা; home feed-এ body থাকে না,
+            // তাই /api/story/:id থেকে টেনে আনা হয় (একবারই)।
+            if (st.bodyText.isEmpty()) {
+                val key = "story:" + st.id
+                if (key !in fetchedKeys) {
+                    fetchedKeys += key
+                    thread {
+                        val full = Api.fetchStory(st.id)
+                        if (full != null && full.bodyText.isNotEmpty()) runOnUiThread {
+                            mergeStories(listOf(full))
+                            val cur = stack.lastOrNull()
+                            if (cur is Screen.Article && cur.storyId == st.id) render()
+                        }
+                    }
+                }
+                col.addView(u.bodyMedium("পুরো লেখা লোড হচ্ছে…", t.onSurfaceVariant)
+                    .apply { layoutParams = u.lp(bottom = Space.md) })
+            }
             val body = if (st.bodyText.isNotEmpty()) st.bodyText else st.summary
             body.split("\n\n").forEach { para ->
                 if (para.isNotBlank()) col.addView(u.bodyLarge(para.trim()).apply {
@@ -1980,9 +2222,14 @@ class MainActivity : Activity() {
         actions.addView(u.outlinedButton("শেয়ার", "share") { shareStory(st) }
             .apply { layoutParams = u.lp(w = 0, weight = 1f) })
         col.addView(actions)
+        val related = visible().filter { it.id != st.id && it.category == st.category }.take(3)
+        if (related.isNotEmpty()) {
+            col.addView(u.sectionHead("সম্পর্কিত খবর"))
+            related.forEach { col.addView(storyCard(it)) }
+        }
         col.addView(u.textButton("ভুল খবর / অভিযোগ জানান", "info") {
             val intent = Intent(Intent.ACTION_SENDTO,
-                Uri.parse("mailto:?subject=" + Uri.encode("খবরপাতা — অভিযোগ: " + st.title)))
+                Uri.parse("mailto:easinarafat7star@gmail.com?subject=" + Uri.encode("খবরপাতা — অভিযোগ: " + st.title)))
             try { startActivity(intent) } catch (e: Exception) { snackbar("ইমেইল অ্যাপ পাওয়া যায়নি") }
         }.apply { layoutParams = u.lp(top = Space.sm, bottom = Space.md) })
         return col
@@ -2161,7 +2408,7 @@ class MainActivity : Activity() {
         })
         row.addView(u.filledButton("যোগ করুন", "plus") {
             val kw = typed.trim()
-            if (kw.isEmpty()) snackbar("শব্দ লিখুন") else {
+            if (kw.length < 3) snackbar("অন্তত ৩ অক্ষরের শব্দ লিখুন — ছোট শব্দে সব খবর আটকে যাবে") else {
                 val set = prefs.blockedKeywords; set.add(kw); prefs.blockedKeywords = set; render()
                 snackbar("‘$kw’ block করা হয়েছে")
             }

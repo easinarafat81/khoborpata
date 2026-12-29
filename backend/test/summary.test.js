@@ -63,9 +63,10 @@ test("তথ্য কম হলে limited=true ও সামারি ছো�
   const empty = summarizeText({ title: "শুধু headline", text: "" });
   assert.deepEqual(empty, { text: "", bullets: [], limited: true, method: "extractive" });
 
-  // শুধু কাটা বাক্য থাকলে সেটাই …সহ limited সামারি (বানানো নয়, খালিও নয়)
+  // কাটা বাক্য ক্রিয়াপদে শেষ হওয়া সম্পূর্ণ বাক্য হলে "…" ঝেড়ে
+  // সম্পূর্ণ বাক্য হিসেবেই থাকে (অর্ধেক বাক্য নয়), limited লেবেলসহ
   const truncated = summarizeText({ title: "খবর", text: "আগুন লেগেছে কার্যালয়ে, কারা দিয়েছে জানা যায়নি..." });
-  assert.match(truncated.text, /জানা যায়নি\.\.\.$/);
+  assert.equal(truncated.text, "আগুন লেগেছে কার্যালয়ে, কারা দিয়েছে জানা যায়নি।");
   assert.equal(truncated.limited, true);
   assert.deepEqual(truncated.bullets, []);
   // সম্পূর্ণ বাক্য থাকলে কাটা বাক্য বাদ
@@ -225,4 +226,97 @@ test("API: সব route-এ autoSummary; admin toggle default off ও regenerate
   assert.equal(regenAll.stories, 2);
   assert.equal(regenAll.methods["workers-ai"], 0);
   assert.equal(regenAll.methods.extractive, 2);
+});
+
+test("সামারি: description-এর সব তথ্য ব্যবহার — ৫ বাক্যে ২+৩, ৪ বাক্যে ২+২, কাটা শেষ বাক্য উদ্ধার", () => {
+  const five = [
+    "ঘন কুয়াশার কারণে দৌলতদিয়া-পাটুরিয়া নৌরুটে ফেরি চলাচল বন্ধ রয়েছে।",
+    "মঙ্গলবার ভোর ৫টা থেকে ফেরি চলাচল বন্ধ রাখা হয়েছে বলে জানিয়েছে বিআইডব্লিউটিসি।",
+    "নৌরুটের দুই পারে অন্তত ৩৫০ যানবাহন আটকা পড়েছে।",
+    "যাত্রীদের দুর্ভোগ কমাতে ঘাটে অতিরিক্ত কর্মী মোতায়েন করা হয়েছে।",
+    "আবহাওয়া অধিদপ্তর জানিয়েছে, আগামী দুই দিন কুয়াশা থাকতে পারে।",
+  ].join(" ");
+  const r5 = summarizeText({ title: "কুয়াশায় ফেরি বন্ধ", text: five });
+  assert.equal(splitSentences(r5.text).length, 2);
+  assert.equal(r5.bullets.length, 3);
+  assert.equal(r5.limited, false);
+  // ৫ বাক্যের সবকটাই সামারিতে (text+bullet) — কোনো তথ্য ফেলা নয়
+  for (const s of splitSentences(five))
+    assert.ok(r5.text.includes(s) || r5.bullets.includes(s), `বাদ পড়েছে: ${s}`);
+
+  const r4 = summarizeText({ title: "কুয়াশায় ফেরি বন্ধ",
+    text: five.split("। ").slice(0, 4).join("। ") + "।" });
+  assert.equal(splitSentences(r4.text).length, 2);
+  assert.equal(r4.bullets.length, 2);
+  assert.equal(r4.limited, true); // তথ্য কম — লেবেল থাকে, তবু সব বাক্য ব্যবহৃত
+
+  // description-এর শেষ বাক্য "…" দিয়ে কাটা কিন্তু সম্পূর্ণ বাক্য —
+  // আগের নিয়মে বাদ পড়ে সামারি এক বাক্যে নেমে আসত
+  const rTrunc = summarizeText({ title: "কুয়াশায় ফেরি বন্ধ",
+    text: "ঘন কুয়াশার কারণে দৌলতদিয়া-পাটুরিয়া নৌরুটে ফেরি চলাচল বন্ধ রয়েছে। " +
+      "নৌরুটের দুই পারে অন্তত ৩৫০ যানবাহন আটকা পড়েছে এবং যাত্রীদের দুর্ভোগ বেড়েছে..." });
+  assert.equal(splitSentences(rTrunc.text).length, 2);
+  assert.ok(rTrunc.text.includes("৩৫০ যানবাহন"));
+  assert.ok(!rTrunc.text.includes("..."));
+  assert.equal(rTrunc.limited, true);
+});
+
+test("normalize: সংরক্ষিত summary বাক্যের সীমানায় কাটে, অর্ধেক বাক্য থাকে না", () => {
+  const item = {
+    title: "কুয়াশায় দৌলতদিয়া-পাটুরিয়ায় ফেরি বন্ধ", url: "https://e.com/9",
+    imageUrl: null, summaryRaw: LONG, bodyRaw: "",
+    publishedRaw: "2026-12-29T08:00:00+06:00", categories: [],
+  };
+  const ext = normalizeItem(item, { id: "x", name: "X", own: false });
+  assert.ok(ext.summary.length <= 280);
+  assert.ok(ext.summary.endsWith("।"), `summary অর্ধেক বাক্যে কাটা: ${ext.summary}`);
+  assert.ok(!ext.summary.includes("…"));
+  // ingestion সামারি: ২-৩ বাক্য + ৩-৫ bullet, সংখ্যা হুবহু
+  assert.ok(splitSentences(ext.autoSummary.text).length >= 2);
+  assert.ok(ext.autoSummary.bullets.length >= 3);
+  assert.ok((ext.autoSummary.text + ext.autoSummary.bullets.join(" ")).includes("৩৫০"));
+});
+
+test("cluster সামারি: sitemap পত্রিকা (summary নেই) থাকলেও ২ পত্রিকার তথ্যে পূর্ণ সামারি", () => {
+  const mk = (id, sourceId, title, summary) => ({
+    id, sourceId, sourceName: sourceId, title, summary, imageUrl: null,
+    url: `https://e.com/${id}`, publishedAt: "2026-12-29T08:00:00+06:00",
+    category: "national", district: null, own: false, bodyText: null,
+  });
+  const stories = [
+    mk("s1", "risingbd", "ঘন কুয়াশায় দৌলতদিয়া পাটুরিয়ায় ফেরি বন্ধ", LONG),
+    mk("s2", "jagonews24", "কুয়াশায় দৌলতদিয়া-পাটুরিয়া নৌরুটে ফেরি চলাচল বন্ধ",
+      "কুয়াশার কারণে ফেরি বন্ধ থাকায় ঘাটে যানবাহনের দীর্ঘ সারি তৈরি হয়েছে। " +
+      "বিআইডব্লিউটিসির কর্মকর্তারা জানিয়েছেন, দৃষ্টিসীমা বাড়লেই ফেরি ছাড়বে। " +
+      "আটকা পড়া যাত্রীদের জন্য ঘাটে পানি ও খাবারের ব্যবস্থা করা হয়েছে।"),
+    mk("s3", "jugantor", "দৌলতদিয়ায় কুয়াশার কারণে ফেরি চলাচল বন্ধ", ""), // sitemap
+    mk("s4", "tbsbangla", "পাটুরিয়া ঘাটে কুয়াশায় ফেরি বন্ধ রয়েছে", ""), // sitemap
+  ];
+  for (const s of stories) s.autoSummary = summarizeStory(s);
+  const clusters = buildClusters(stories);
+  assert.equal(clusters.length, 1);
+  assert.equal(clusters[0].sourceCount, 4);
+  const r = clusters[0].autoSummary;
+  assert.ok(splitSentences(r.text).length >= 2);
+  assert.ok(r.bullets.length >= 3);
+  assert.equal(r.limited, false);
+});
+
+test("home payload: slim সামারি অর্ধেক বাক্যে কাটে না", async () => {
+  const state = emptyState();
+  state.stories = [{
+    id: "s1", sourceId: "risingbd", sourceName: "রাইজিংবিডি",
+    title: "কুয়াশায় ফেরি বন্ধ", summary: LONG, imageUrl: null,
+    url: "https://e.com/s1", publishedAt: "2026-12-29T08:00:00+06:00",
+    category: "national", district: null, own: false, bodyText: null,
+    rawCategory: "", autoSummary: summarizeText({ title: "কুয়াশায় ফেরি বন্ধ", text: LONG }),
+  }];
+  const home = await (await handleRequest(
+    new Request("http://x/api/home"), state, {}, memoryStore(state))).json();
+  const a = home.stories[0].autoSummary;
+  assert.ok(a.text.endsWith("।") && !a.text.includes("…"), `home text অর্ধেক বাক্য: ${a.text}`);
+  for (const b of a.bullets)
+    assert.ok(b.endsWith("।") && !b.includes("…"), `home bullet অর্ধেক বাক্য: ${b}`);
+  assert.ok(!home.stories[0].summary.includes("…") ||
+    home.stories[0].summary.endsWith("।"));
 });

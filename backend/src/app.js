@@ -10,12 +10,87 @@ import {
   storySummaryHash, summarizeCluster, summarizeStorySmart,
 } from "./summary.js";
 import { ADMIN_HTML } from "./admin-page.js";
+import { normalizeDistrictName } from "./districts.js";
 
 const json = (data, status = 200, extra = {}) =>
   new Response(JSON.stringify(data), {
     status,
     headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", ...extra },
   });
+
+// --- ETag / If-None-Match (audit #২৯) ---
+// আগে ETag পাঠানো হলেও If-None-Match মানা হতো না — প্রতি poll-এ পুরো
+// body যেত। এখন public GET-এ বিষয়বস্তুর hash-ই ETag (generatedAt বাদ —
+// ওটা প্রতি request-এ বদলায়, বিষয়বস্তু বদলায় না); মিললে 304, body নেই।
+function hashString(str) {
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    h1 = Math.imul(h1 ^ str.charCodeAt(i), 0x01000193) >>> 0;
+    h2 = Math.imul(h2 + str.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function etagMatches(request, etag) {
+  const header = request.headers.get("if-none-match");
+  if (!header) return false;
+  const bare = etag.replace(/^W\//, "");
+  return header.split(",").some((part) => {
+    const v = part.trim().replace(/^W\//, "");
+    return v === "*" || v === bare;
+  });
+}
+
+function jsonWithEtag(request, data, extra = {}) {
+  const { generatedAt, ...stable } = data || {};
+  const etag = `"${hashString(JSON.stringify(stable))}"`;
+  const headers = { etag, "cache-control": "public, max-age=60", ...extra };
+  if (etagMatches(request, etag))
+    return new Response(null, {
+      status: 304,
+      headers: { "access-control-allow-origin": "*", ...headers },
+    });
+  return json(data, 200, headers);
+}
+
+// --- Constant-time token তুলনা (audit #৩৪) ---
+// সাধারণ !== তুলনায় মিলের দৈর্ঘ্য অনুযায়ী সময় বদলায়; এখানে পুরো
+// দৈর্ঘ্য ঘুরে XOR জমা হয়, মাঝপথে থামা নয়।
+export function constantTimeEqual(a, b) {
+  const x = String(a || ""), y = String(b || "");
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++)
+    diff |= (x.charCodeAt(i % Math.max(1, x.length)) || 0) ^
+            (y.charCodeAt(i % Math.max(1, y.length)) || 0);
+  return diff === 0 && x.length > 0;
+}
+
+// --- হালকা route (audit #২৯) ---
+// /admin পাতা, OPTIONS, অজানা route-এর 404, ভুল বিভাগ, q-ছাড়া search —
+// এগুলোর জন্য D1 থেকে পুরো state (শত শত story bodyTextসহ) টানার দরকার
+// নেই। Worker এই যাচাইয়ে state load এড়ায়; handleRequest state=null
+// পেলেও এই route-গুলো ঠিকমতো উত্তর দেয়।
+const PUBLIC_GET_ROUTES = [
+  /^\/api\/config$/, /^\/api\/app-update$/, /^\/api\/home$/,
+  /^\/api\/latest$/, /^\/api\/categories\/[\w-]+$/,
+  /^\/api\/story\/[\w-]+$/, /^\/api\/cluster\/[\w-]+$/,
+  /^\/api\/sources$/, /^\/api\/search$/, /^\/$/,
+];
+export function isLightRequest(request) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/$/, "") || "/";
+  const method = request.method.toUpperCase();
+  if (method === "OPTIONS") return true;
+  if (method === "GET" && path === "/admin") return true;
+  if (path.startsWith("/api/admin/")) return false; // auth + state লাগে
+  if (method !== "GET") return true; // public route-এ GET ছাড়া 404-ই হবে
+  const cat = path.match(/^\/api\/categories\/([\w-]+)$/);
+  if (cat && !CATEGORY_IDS.has(cat[1])) return true;
+  if (path === "/api/search" && !(url.searchParams.get("q") || "").trim())
+    return true;
+  return !PUBLIC_GET_ROUTES.some((re) => re.test(path));
+}
 
 export function publicStory(s, { full = false } = {}) {
   return {
@@ -34,9 +109,24 @@ export function publicStory(s, { full = false } = {}) {
 // পাঠালে timeout হয়। কার্ডের জন্য যতটুকু লাগে ততটুকুই; পুরো লেখা
 // /api/story/:id-তে। bodyText home-এ কখনো নয়।
 export function slimStory(s) {
+  // বাক্যের সীমানায় কাটা: home payload-এ অর্ধেক বাক্য + "…" গেলে
+  // অ্যাপে সামারি অসম্পূর্ণ/ভুল দেখায়। সীমার মধ্যে যতগুলো সম্পূর্ণ
+  // বাক্য ধরে ততগুলো; প্রথম বাক্যটাই সীমার বড় হলে সেটা পুরোটাই
+  // যায় (সঠিকতা আগে, আকার পরে — বাক্য নিজেই সীমিত দৈর্ঘ্যের)।
   const cut = (t, n) => {
-    const v = String(t || "");
-    return v.length > n ? v.slice(0, n).trimEnd() + "…" : v;
+    const v = String(t || "").trim();
+    if (v.length <= n) return v;
+    const head = v.slice(0, n);
+    const lastEnd = Math.max(head.lastIndexOf("।"), head.lastIndexOf("?"), head.lastIndexOf("!"));
+    if (lastEnd >= n * 0.4) return head.slice(0, lastEnd + 1).trim();
+    const firstEnd = Math.min(
+      ...["।", "?", "!"].map((c) => {
+        const i = v.indexOf(c);
+        return i === -1 ? Infinity : i;
+      }));
+    if (Number.isFinite(firstEnd) && firstEnd < 700) return v.slice(0, firstEnd + 1).trim();
+    const lastSpace = head.lastIndexOf(" ");
+    return (lastSpace > n * 0.6 ? head.slice(0, lastSpace) : head).trimEnd() + "…";
   };
   const a = ensureStorySummary(s);
   return {
@@ -92,16 +182,46 @@ export async function handleRequest(request, state, env = {}, store = { persist:
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/$/, "") || "/";
   const method = request.method.toUpperCase();
-  if (method === "OPTIONS") return new Response(null, { headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization,content-type", "access-control-allow-methods": "GET,POST,OPTIONS" } });
+  if (method === "OPTIONS") return new Response(null, { headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization,content-type", "access-control-allow-methods": "GET,POST,DELETE,OPTIONS" } });
 
-  const stories = visibleStories(state);
-  const byId = new Map(stories.map((s) => [s.id, s]));
-  const clusters = visibleClusters(state, stories);
+  // হালকা route: state ছাড়াই উত্তর (Worker D1 load এড়ায়, audit #২৯)
+  if (isLightRequest(request)) {
+    if (method === "GET" && path === "/admin")
+      return new Response(ADMIN_HTML, { headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "content-security-policy":
+          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+      } });
+    const lightCat = path.match(/^\/api\/categories\/([\w-]+)$/);
+    if (method === "GET" && lightCat && !CATEGORY_IDS.has(lightCat[1]))
+      return json({ error: "unknown-category" }, 404);
+    if (method === "GET" && path === "/api/search")
+      return json({ error: "q-required" }, 400);
+    return json({ error: "not-found", path }, 404);
+  }
+  if (!state) return json({ error: "state-unavailable" }, 503);
+
+  // ভারী visible হিসাব শুধু যে route-এ লাগে সেখানেই (config/sources/
+  // admin-এ নয়) — একবার হিসাব করে cache
+  let visibleCache = null;
+  const visible = () => {
+    if (!visibleCache) {
+      const stories = visibleStories(state);
+      visibleCache = {
+        stories,
+        byId: new Map(stories.map((x) => [x.id, x])),
+        clusters: visibleClusters(state, stories),
+      };
+    }
+    return visibleCache;
+  };
   const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "30", 10) || 30));
 
   // ---------- Public API ----------
   if (method === "GET" && path === "/api/config") {
-    return json({
+    return jsonWithEtag(request, {
       configVersion: state.configVersion,
       generatedAt: toDhakaISO(new Date().toISOString()),
       categories: CATEGORIES,
@@ -115,7 +235,7 @@ export async function handleRequest(request, state, env = {}, store = { persist:
       ...ingestionTimes(state),
       // একই sync-এ update manifest-ও (canonical route /api/app-update)
       appUpdate: publicAppUpdate(state),
-    }, 200, { etag: `"config-v${state.configVersion}"`, "cache-control": "public, max-age=60" });
+    });
   }
 
   // App update manifest: {versionCode, versionName, apkUrl, notes, mandatory}
@@ -123,14 +243,12 @@ export async function handleRequest(request, state, env = {}, store = { persist:
   // Admin manifest বদলালে configVersion বাড়ে — তাই /api/config poll করা
   // অ্যাপ বদল টের পেয়ে এই route আবার দেখলেই update পাবে।
   if (method === "GET" && path === "/api/app-update") {
-    return json(
-      { ...publicAppUpdate(state), configVersion: state.configVersion },
-      200,
-      { etag: `"config-v${state.configVersion}"`, "cache-control": "public, max-age=60" }
-    );
+    return jsonWithEtag(request,
+      { ...publicAppUpdate(state), configVersion: state.configVersion });
   }
 
   if (method === "GET" && path === "/api/home") {
+    const { stories, byId, clusters } = visible();
     const pinned = state.breakingPinId ? byId.get(state.breakingPinId) : null;
     const bigCluster = clusters.find((c) => (c.sourceCount || c.storyIds.length) >= 3);
     const breaking = pinned || (bigCluster ? byId.get(bigCluster.storyIds[bigCluster.storyIds.length - 1]) : stories[0] || null);
@@ -146,7 +264,7 @@ export async function handleRequest(request, state, env = {}, store = { persist:
     stories.slice(0, 20).forEach(addStory);
     stories.filter((s) => s.own).slice(0, 10).forEach(addStory);
     homeClusters.forEach((c) => c.storyIds.forEach((id) => addStory(byId.get(id))));
-    return json({
+    return jsonWithEtag(request, {
       configVersion: state.configVersion,
       generatedAt: toDhakaISO(new Date().toISOString()),
       sources: state.sources.map((s) => ({ id: s.id, name: s.name, type: s.type, own: !!s.own, enabled: !!s.enabled })),
@@ -161,31 +279,44 @@ export async function handleRequest(request, state, env = {}, store = { persist:
         autoSummary: ensureClusterSummary(c, byId),
       })),
       categories: CATEGORIES.map((c) => ({ ...c, count: counts[c.id] || 0 })),
-    }, 200, { "cache-control": "public, max-age=60" });
+    });
   }
 
+  // সর্বশেষ খবর; filter: source, district (একরূপ বানান — "রাঙামাটি"
+  // পাঠালেও "রাঙ্গামাটি" মিলবে), category। limit সর্বোচ্চ ১০০।
   if (method === "GET" && path === "/api/latest") {
     const source = url.searchParams.get("source");
-    const district = url.searchParams.get("district");
-    let list = stories;
+    const districtRaw = url.searchParams.get("district");
+    const district = districtRaw ? normalizeDistrictName(districtRaw) : null;
+    const category = url.searchParams.get("category");
+    if (category && !CATEGORY_IDS.has(category))
+      return json({ error: "unknown-category" }, 404);
+    let list = visible().stories;
     if (source) list = list.filter((s) => s.sourceId === source);
     if (district) list = list.filter((s) => s.district === district);
-    return json({ configVersion: state.configVersion, stories: list.slice(0, limit).map((s) => publicStory(s)) });
+    if (category) list = list.filter((s) => s.category === category);
+    return jsonWithEtag(request, {
+      configVersion: state.configVersion,
+      total: list.length,
+      filters: { source: source || null, district, category: category || null },
+      stories: list.slice(0, limit).map((s) => publicStory(s)),
+    });
   }
 
   const catMatch = path.match(/^\/api\/categories\/([\w-]+)$/);
   if (method === "GET" && catMatch) {
     if (!CATEGORY_IDS.has(catMatch[1])) return json({ error: "unknown-category" }, 404);
-    const list = stories.filter((s) => s.category === catMatch[1]);
-    return json({ category: CATEGORIES.find((c) => c.id === catMatch[1]), stories: list.slice(0, limit).map((s) => publicStory(s)) });
+    const list = visible().stories.filter((s) => s.category === catMatch[1]);
+    return jsonWithEtag(request, { category: CATEGORIES.find((c) => c.id === catMatch[1]), total: list.length, stories: list.slice(0, limit).map((s) => publicStory(s)) });
   }
 
   const storyMatch = path.match(/^\/api\/story\/([\w-]+)$/);
   if (method === "GET" && storyMatch) {
+    const { byId, clusters } = visible();
     const s = byId.get(storyMatch[1]);
     if (!s) return json({ error: "story-not-found" }, 404);
     const cluster = clusters.find((c) => c.storyIds.includes(s.id));
-    return json({
+    return jsonWithEtag(request, {
       story: publicStory(s, { full: true }),
       clusterId: cluster ? cluster.id : null,
       sameEvent: cluster
@@ -196,13 +327,14 @@ export async function handleRequest(request, state, env = {}, store = { persist:
 
   const clusterMatch = path.match(/^\/api\/cluster\/([\w-]+)$/);
   if (method === "GET" && clusterMatch) {
+    const { byId, clusters } = visible();
     const c = clusters.find((x) => x.id === clusterMatch[1]);
     if (!c) return json({ error: "cluster-not-found" }, 404);
-    return json({ comparison: clusterComparison(c, byId) });
+    return jsonWithEtag(request, { comparison: clusterComparison(c, byId) });
   }
 
   if (method === "GET" && path === "/api/sources") {
-    return json({
+    return jsonWithEtag(request, {
       sources: state.sources.map((s) => ({
         id: s.id, name: s.name, type: s.type, own: !!s.own, enabled: !!s.enabled,
         health: (state.health || {})[s.id] || null,
@@ -213,19 +345,17 @@ export async function handleRequest(request, state, env = {}, store = { persist:
   if (method === "GET" && path === "/api/search") {
     const q = (url.searchParams.get("q") || "").trim();
     if (!q) return json({ error: "q-required" }, 400);
-    const list = stories.filter((s) => s.title.includes(q) || (s.summary || "").includes(q));
-    return json({ q, stories: list.slice(0, limit).map((s) => publicStory(s)) });
+    const list = visible().stories.filter((s) => s.title.includes(q) || (s.summary || "").includes(q));
+    return jsonWithEtag(request, { q, total: list.length, stories: list.slice(0, limit).map((s) => publicStory(s)) });
   }
 
-  // ---------- Admin ----------
-  if (method === "GET" && path === "/admin") {
-    return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
-  }
-
+  // ---------- Admin ---------- (/admin পাতা ওপরে হালকা route-এ)
   if (path.startsWith("/api/admin/")) {
     if (!env.ADMIN_TOKEN) return json({ error: "admin-token-not-configured" }, 503);
     const auth = request.headers.get("authorization") || "";
-    if (auth !== `Bearer ${env.ADMIN_TOKEN}`) return json({ error: "unauthorized" }, 401);
+    const presented = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    if (!constantTimeEqual(presented, env.ADMIN_TOKEN))
+      return json({ error: "unauthorized" }, 401);
 
     if (method === "GET" && path === "/api/admin/state") {
       return json({
@@ -245,9 +375,17 @@ export async function handleRequest(request, state, env = {}, store = { persist:
       });
     }
 
-    if (method !== "POST") return json({ error: "method-not-allowed" }, 405);
+    if (method !== "POST" && method !== "DELETE")
+      return json({ error: "method-not-allowed" }, 405);
     let body = {};
-    try { body = await request.json(); } catch { return json({ error: "bad-json" }, 400); }
+    // DELETE-এ body থাকতেও পারে, নাও পারে (raw query param-এও দেওয়া যায়)
+    const rawBody = await request.text();
+    if (rawBody.trim()) {
+      try { body = JSON.parse(rawBody); }
+      catch { return json({ error: "bad-json" }, 400); }
+    } else if (method === "POST") {
+      return json({ error: "bad-json" }, 400);
+    }
 
     const bump = async (change) => {
       state.configVersion += 1;
@@ -265,9 +403,16 @@ export async function handleRequest(request, state, env = {}, store = { persist:
     }
 
     if (path === "/api/admin/breaking") {
-      if (body.storyId && !state.stories.some((s) => s.id === body.storyId))
+      // Pin মোছা (audit #৩৪): DELETE, অথবা আগের মতো POST {storyId: null}
+      if (method === "DELETE" || !body.storyId) {
+        if (!state.breakingPinId)
+          return json({ ok: true, configVersion: state.configVersion, breakingPinId: null });
+        state.breakingPinId = null;
+        return bump({ type: "breaking", storyId: null, extra: { breakingPinId: null } });
+      }
+      if (!state.stories.some((s) => s.id === body.storyId))
         return json({ error: "story-not-found" }, 404);
-      state.breakingPinId = body.storyId || null;
+      state.breakingPinId = body.storyId;
       return bump({ type: "breaking", storyId: state.breakingPinId, extra: { breakingPinId: state.breakingPinId } });
     }
 
@@ -278,13 +423,29 @@ export async function handleRequest(request, state, env = {}, store = { persist:
       return bump({ type: "takedown", storyId: s.id, takenDown: s.takenDown, extra: { storyId: s.id, takenDown: s.takenDown } });
     }
 
-    if (path === "/api/admin/category-mapping") {
-      const raw = String(body.raw || "").trim();
+    if (path === "/api/admin/category-mapping" ||
+        path === "/api/admin/category-mapping/delete") {
+      const raw = String(body.raw || url.searchParams.get("raw") || "").trim();
+      // Mapping মোছা (audit #৩৪): DELETE {raw} / ?raw=…, বা POST …/delete
+      if (method === "DELETE" || path.endsWith("/delete")) {
+        if (!raw || !(state.categoryMappings || {})[raw])
+          return json({ error: "mapping-not-found" }, 404);
+        const nextMappings = { ...state.categoryMappings };
+        delete nextMappings[raw];
+        state.categoryMappings = nextMappings;
+        let changed = 0;
+        for (const s of state.stories) {
+          const next = mapCategory((s.rawCategory || "").split(" | "), s.url, s.title, state.categoryMappings, s.sourceId);
+          if (next !== s.category) { s.category = next; changed++; }
+        }
+        return bump({ type: "category-mapping-delete", raw,
+          extra: { categoryMappings: state.categoryMappings, storiesRecategorized: changed } });
+      }
       if (!raw || !CATEGORY_IDS.has(body.category)) return json({ error: "bad-mapping" }, 400);
       state.categoryMappings = { ...(state.categoryMappings || {}), [raw]: body.category };
       let changed = 0;
       for (const s of state.stories) {
-        const next = mapCategory((s.rawCategory || "").split(" | "), s.url, s.title, state.categoryMappings);
+        const next = mapCategory((s.rawCategory || "").split(" | "), s.url, s.title, state.categoryMappings, s.sourceId);
         if (next !== s.category) { s.category = next; changed++; }
       }
       return bump({ type: "category-mapping", raw, category: body.category, extra: { categoryMappings: state.categoryMappings, storiesRecategorized: changed } });
@@ -371,7 +532,7 @@ export async function handleRequest(request, state, env = {}, store = { persist:
   }
 
   if (method === "GET" && path === "/") {
-    return json({ name: "KhoborPata API", configVersion: state.configVersion,
+    return jsonWithEtag(request, { name: "KhoborPata API", configVersion: state.configVersion,
       routes: ["/api/config", "/api/app-update", "/api/home", "/api/latest", "/api/categories/:id", "/api/story/:id",
         "/api/cluster/:id", "/api/sources", "/api/search?q=", "/admin"] });
   }

@@ -41,8 +41,57 @@ export function normWords(text) {
   return String(text || "").toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim().split(" ").filter(Boolean);
 }
+
+// বাংলা শব্দরূপ সহনশীলতা: সাধারণ বিভক্তি/প্রত্যয় ছাঁটা, যাতে
+// ফেরি/ফেরির/ফেরিতে, কুয়াশা/কুয়াশায়/কুয়াশার, দৌলতদিয়া/দৌলতদিয়ায়/
+// দৌলতদিয়ার একই token হয়। cluster (normalize.js) ও সামারির
+// duplicate/headline-মিল — দুটোতেই এই একই stemmer। সাবধানি নিয়ম:
+// শুধু বাংলা শব্দ, stem অন্তত ২ অক্ষর, সর্বোচ্চ ২ ধাপ (বেড়েছে->বেড়ে->বেড়)।
+const STEM_SUFFIXES = [
+  "দেরকে", "গুলোকে", "গুলোর", "য়েছেন", "য়েছে", "গুলো", "গুলি", "খানাকে",
+  "দের", "থেকে", "ছিলেন", "ছেন", "ছিল", "লেন", "বেন", "খানা", "খানি",
+  // "ের" = ে+র (জনের, ট্রাকের) — স্বতন্ত্র "এর" (এ+র) নয়, সেটা মিলতই না
+  "তে", "কে", "রা", "ের", "য়ে", "ছে", "লো", "লাম", "বে", "টি", "টা", "য়", "ে", "র",
+];
+// তে-বিভক্তি নয়, শব্দেরই অংশ ত+ে (রাত+ে, হাত+ে)
+const STEM_EXCEPTIONS = { "রাতে": "রাত", "হাতে": "হাত", "ভাতে": "ভাত", "জাতে": "জাত" };
+export function stemWord(word) {
+  let w = String(word || "");
+  if (!/[\u0980-\u09FF]/.test(w)) return w; // সংখ্যা/ইংরেজি অপরিবর্তিত
+  if (STEM_EXCEPTIONS[w]) return STEM_EXCEPTIONS[w];
+  for (let step = 0; step < 2 && w.length >= 4; step++) {
+    const suf = STEM_SUFFIXES.find((s) => {
+      if (!w.endsWith(s) || w.length - s.length < 2) return false;
+      // দ্বিতীয় ধাপে শুধু ে/য়ে (বেড়েছে->বেড়ে->বেড়, বলেছেন->বলে->বল);
+      // নইলে সরকারকে->সরকার->সরকা জাতীয় অতিরিক্ত ছাঁটা হয়
+      if (step === 1 && s !== "ে" && s !== "য়ে") return false;
+      // কে-বিভক্তি শুধু ব্যঞ্জনের পরে (মানুষকে, সরকারকে); মাত্রা/়-এর
+      // পরে ক শব্দের অংশ (দিকে->দিক, মহাসড়কে->মহাসড়ক, লোকে->লোক)
+      if (s === "কে") {
+        const before = w.charCodeAt(w.length - 3);
+        if (!(before >= 0x0995 && before <= 0x09b9)) return false;
+      }
+      return true;
+    });
+    if (!suf) break;
+    w = w.slice(0, -suf.length);
+  }
+  return w;
+}
+
+// stem করার পর যে রূপগুলো অর্থহীন/সাধারণ — token হিসেবেই বাদ
+// (আজকের->আজক, কারণে->কারণ, বিরুদ্ধে->বিরুদ্ধ, বলেছেন->বল…)
+export const STOP_STEMS = new Set([
+  "আজক", "কারণ", "বিরুদ্ধ", "বিষয়", "সম্পর্ক", "বাংলাদেশ", "বল", "কর",
+  "জানি", "জানা", "হয়", "রয়ে", "রয়", "থাক", "যা", "আস", "গে", "এসে",
+  "পে", "দি", "নি", "উঠে", "নেমে",
+]);
+
 const contentWords = (text) =>
-  normWords(text).filter((w) => w.length >= 2 && !STOPWORDS.has(w));
+  normWords(text)
+    .filter((w) => w.length >= 2 && !STOPWORDS.has(w))
+    .map(stemWord)
+    .filter((w) => w.length >= 2 && !STOP_STEMS.has(w) && !STOPWORDS.has(w));
 
 /**
  * বাংলা বাক্য ভাগ: দাঁড়ি (।), ?, !, … ও বাক্য-শেষের period।
@@ -82,9 +131,31 @@ function cleanSentence(raw) {
   return s;
 }
 
+// feed description প্রায়ই শেষ বাক্যে "…" দিয়ে কাটা থাকে। পুরো বাক্যটা
+// ফেলে দিলে তথ্য হারায় (সামারি এক বাক্যে নেমে আসে), আবার অর্ধেক বাক্য
+// দেখানোও ঠিক নয়। তাই: কাটা অংশের আগের লেখা ক্রিয়াপদে শেষ হওয়া
+// সম্পূর্ণ বাক্য/উপবাক্য হলে সেটুকুই "।" দিয়ে রাখা হয়; নইলে বাদ।
+const VERB_END_RE =
+  /(য়েছে|য়েছেন|ছেন|ছে|লেন|লো|বেন|বে|এন|আছে|হয়|যায়নি|হয়নি|পারেনি|করেনি|বলেনি|আসেনি|ছিলেন|ছিল)$/;
+function salvageTruncated(s) {
+  if (!/(…|\.\.\.)\s*[।?!]?$/.test(s)) return s;
+  const body = s.replace(/\s*(…|\.\.\.)\s*[।?!]?$/, "").trim();
+  const lastWord = body.split(/\s+/).pop() || "";
+  if (body.length >= 25 && VERB_END_RE.test(lastWord)) return body + "।";
+  // শেষ উপবাক্য অসম্পূর্ণ হলেও আগের সম্পূর্ণ উপবাক্যটা রাখা যায়
+  const cut = Math.max(
+    body.lastIndexOf(", "), body.lastIndexOf(" এবং "),
+    body.lastIndexOf(" কিন্তু "), body.lastIndexOf(" তবে "));
+  if (cut >= 40 && cut >= body.length * 0.5) {
+    const head = body.slice(0, cut).trim();
+    if (VERB_END_RE.test(head.split(/\s+/).pop() || "")) return head + "।";
+  }
+  return s; // সত্যিই অর্ধেক বাক্য — isUsable বাদ দেবে
+}
+
 function isUsable(s) {
-  if (s.length < 15) return false;
-  if (normWords(s).length < 3) return false;
+  if (s.length < 10) return false;
+  if (normWords(s).length < 2) return false;
   if (/(…|\.\.\.)\s*[।?!]?$/.test(s)) return false; // কাটা/অসম্পূর্ণ বাক্য নয়
   if (JUNK_RE.some((re) => re.test(s))) return false;
   return true;
@@ -172,7 +243,7 @@ const byPosition = (a, b) => a.index - b.index;
 export function summarizeText({ title = "", text = "", crossSource = null } = {}) {
   const input = String(text || "").trim();
   const headline = new Set(contentWords(title));
-  const cleaned = splitSentences(input).map(cleanSentence);
+  const cleaned = splitSentences(input).map(cleanSentence).map(salvageTruncated);
   let sentences = cleaned.filter(isUsable);
   if (!sentences.length) {
     const truncated = cleaned.find((s) => s.length >= 25 &&
@@ -180,17 +251,26 @@ export function summarizeText({ title = "", text = "", crossSource = null } = {}
     if (truncated)
       return { text: truncated, bullets: [], limited: true, method: "extractive" };
   }
-  // headline হুবহু/প্রায় হুবহু পুনরাবৃত্তি বাদ
-  sentences = sentences.filter((s) => {
+  // headline হুবহু/প্রায় হুবহু পুনরাবৃত্তি বাদ — তবে সেটাই একমাত্র তথ্য
+  // হলে খালি সামারির চেয়ে limited লেবেলসহ সেটাই থাকে (তথ্য ফেলা নয়)
+  const nonHeadline = sentences.filter((s) => {
     const tokens = new Set(contentWords(s));
     return !(headline.size && containment(tokens, headline) >= 0.8 &&
       s.length <= String(title).length * 1.5);
   });
-  // duplicate/প্রায়-duplicate বাক্য বাদ (আগেরটা থাকে)
+  if (nonHeadline.length) sentences = nonHeadline;
+  // duplicate বাক্য বাদ (আগেরটা থাকে)। Jaccard মাপ: ছোট বাক্য বড় বাক্যের
+  // ভেতরে থাকলেই duplicate নয় — বাড়তি তথ্যওয়ালা বাক্য টিকে যায়।
+  const jaccard = (a, b) => {
+    if (!a.size || !b.size) return 0;
+    let shared = 0;
+    for (const w of a) if (b.has(w)) shared++;
+    return shared / (a.size + b.size - shared);
+  };
   const kept = [];
   for (const s of sentences) {
     const tokens = new Set(contentWords(s));
-    if (kept.some((k) => containment(tokens, k.tokens) >= 0.8)) continue;
+    if (kept.some((k) => jaccard(tokens, k.tokens) >= 0.75)) continue;
     kept.push({ text: s, tokens });
   }
   sentences = kept.map((k) => k.text);
@@ -199,7 +279,9 @@ export function summarizeText({ title = "", text = "", crossSource = null } = {}
     return { text: "", bullets: [], limited: true, method: "extractive" };
 
   const scored = scoreSentences(sentences, title, { crossSource });
-  const textCount = sentences.length >= 6 ? 3 : sentences.length >= 3 ? 2 : sentences.length;
+  // তথ্য যতটা আছে পুরোটা ব্যবহার: ৬+ বাক্যে text ৩ + bullet ৩-৫,
+  // ৫ বাক্যে text ২ + bullet ৩, কম হলে যত বাক্য ততটাই (text আগে ২)।
+  const textCount = sentences.length >= 6 ? 3 : Math.min(2, sentences.length);
   const textPicks = pick(scored, textCount);
   const rest = scored.filter((s) => !textPicks.includes(s));
   // bullet-এ সংখ্যা/নাম-ওয়ালা বাক্য অগ্রাধিকার
@@ -208,7 +290,8 @@ export function summarizeText({ title = "", text = "", crossSource = null } = {}
   const bulletPicks = pick(rest, Math.min(5, rest.length), textPicks);
 
   const bullets = bulletPicks.sort(byPosition).map((s) => s.text);
-  const limited = input.length < 400 || bullets.length < 3;
+  // limited = সত্যিই তথ্য কম (মোট বাছা বাক্য ৫-এর কম), অক্ষর-সংখ্যা নয়
+  const limited = textPicks.length + bullets.length < 5;
   return {
     text: textPicks.sort(byPosition).map((s) => s.text).join(" "),
     bullets,
@@ -250,9 +333,10 @@ export function summarizeCluster(cluster, storiesById) {
   }
   const joined = parts.join(" ");
   const summary = summarizeText({ title: cluster.title, text: joined, crossSource });
-  // বেশিরভাগ পত্রিকা headline-only হলে যৌথ তথ্যও সীমিত
-  const withText = members.filter((s) => (s.summary || "").trim()).length;
-  if (members.length && withText / members.length < 0.5) summary.limited = true;
+  // sitemap পত্রিকার summary থাকে না — তারা cluster-এ থাকলেই যৌথ সামারি
+  // limited নয়। অন্তত ২ পত্রিকার লেখা থেকে যথেষ্ট বাক্য এলে পূর্ণ সামারি;
+  // মাত্র ১ পত্রিকার তথ্য হলে সেটা যৌথ নয়, limited।
+  if (parts.length < 2) summary.limited = true;
   return summary;
 }
 
@@ -277,8 +361,11 @@ export function summaryHash(str) {
   }
   return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
 }
+// সামারি algorithm বদলালে version বাড়াতে হবে — hash বদলে গেলে পরের
+// ingestion-এ D1-র পুরোনো cache সামারি নতুন নিয়মে আবার তৈরি হয়।
+export const SUMMARY_VERSION = 2;
 export const storySummaryHash = (story, inputOverride = null) =>
-  summaryHash(`${story ? story.title : ""}\n${inputOverride != null ? inputOverride : storySummaryInput(story)}`);
+  summaryHash(`v${SUMMARY_VERSION}\n${story ? story.title : ""}\n${inputOverride != null ? inputOverride : storySummaryInput(story)}`);
 
 // ---------- Workers AI ঐচ্ছিক স্তর (deploy + toggle ON ছাড়া চলবে না) ----------
 const BN_DIGITS = "০১২৩৪৫৬৭৮৯";
