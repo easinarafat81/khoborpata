@@ -67,6 +67,7 @@ class MainActivity : Activity() {
     var feedOrigin: FeedOrigin = FeedOrigin.SEED
     var lastUpdatedAt: Long = 0L
     var isLiveFeed = false
+    var lastOfflineSnackbarAt = 0L
     var pendingFeed: Feed? = null
     var pendingNewCount = 0
     var isRefreshing = false
@@ -207,9 +208,15 @@ class MainActivity : Activity() {
                     isLiveFeed = false
                     if (mode == RefreshMode.MANUAL || mode == RefreshMode.PULL) {
                         render()
-                        snackbar(if (!Api.isConfigured())
+                        // অফলাইন বার্তা ১০ মিনিটে একবারের বেশি নয় — বিরক্তি নয়,
+                        // অবস্থা feedStatusRow-তেই সবসময় দেখা যায়
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastOfflineSnackbarAt > 10 * 60 * 1000L) {
+                            lastOfflineSnackbarAt = nowMs
+                            snackbar(if (!Api.isConfigured())
                             "অফলাইন তথ্য দেখাচ্ছে — backend এখনো চালু হয়নি"
-                        else "অফলাইন তথ্য দেখাচ্ছে — সর্বশেষ সংরক্ষিত খবর")
+                            else "অফলাইন তথ্য দেখাচ্ছে — সর্বশেষ সংরক্ষিত খবর")
+                        }
                     } else if (mode == RefreshMode.STARTUP && stack.lastOrNull() !is Screen.Browser) {
                         render()
                     }
@@ -405,7 +412,7 @@ class MainActivity : Activity() {
         }
         val isBrowser = stack.lastOrNull() is Screen.Browser
         val isOnboarding = stack.lastOrNull() is Screen.Onboarding
-        val bottom = if (isBrowser || isOnboarding) Space.lg else 92
+        val bottom = if (isBrowser || isOnboarding) Space.lg else 96 // nav bar-এর ওপরে, ঢাকবে না
         val bar = u.hbox().apply {
             tag = "snackbar"
             background = u.shape(t.inverseSurface, Shape.sm)
@@ -542,7 +549,7 @@ class MainActivity : Activity() {
                 setBackgroundColor(t.background)
                 isFillViewport = true
                 // content bar-এর পেছনে যাবে, কিন্তু শুরু/শেষে আটকাবে না
-                setPadding(0, if (isOnboarding) 0 else dp(68), 0, if (isOnboarding) 0 else dp(92))
+                setPadding(0, if (isOnboarding) 0 else dp(68), 0, if (isOnboarding) 0 else dp(100))
                 clipToPadding = false
                 setOnScrollChangeListener { _, _, scrollY, _, _ -> onContentScrolled(scrollY) }
             }
@@ -923,7 +930,7 @@ class MainActivity : Activity() {
         thread {
             try {
                 val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 8000; conn.readTimeout = 8000
+                conn.connectTimeout = 15000; conn.readTimeout = 20000
                 val bytes = conn.inputStream.use { it.readBytes() }
                 conn.disconnect()
                 val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }

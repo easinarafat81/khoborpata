@@ -134,8 +134,10 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
 
     /** Glass bar পটভূমি: translucent gradient + নিচে/ওপরে সূক্ষ্ম border। */
     fun glassBackground(topBar: Boolean): LayerDrawable {
-        val top = withAlpha(blendColor(t.surface, t.surfaceContainerLow, 0.4f), 222)
-        val bottom = withAlpha(t.surface, 205)
+        // Bottom bar পুরো অস্বচ্ছ — পেছনের লেখা দেখা গেলে (content bleed)
+        // nav-এর লেখা পড়া যায় না (Easin-এর screenshot)। Top bar হালকা glass।
+        val top = withAlpha(blendColor(t.surface, t.surfaceContainerLow, 0.4f), if (topBar) 242 else 255)
+        val bottom = withAlpha(t.surface, if (topBar) 238 else 255)
         val base = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             if (topBar) intArrayOf(top, bottom) else intArrayOf(bottom, top)

@@ -142,8 +142,10 @@ test("API: config/home/cluster/search + admin auth ও version বাড়া",
   assert.equal(config.districts.length, 64);
 
   const home = await (await get("/api/home")).json();
-  assert.equal(home.latest.length, 2);
-  assert.equal(home.latest[0].bodyText, null);
+  assert.equal(home.stories.length, 2);
+  assert.equal(home.stories[0].bodyText, null);
+  assert.ok(Array.isArray(home.sources) && home.sources.length > 0);
+  assert.ok(home.breakingId);
 
   assert.equal(state.clusters.length, 1);
   const cmp = await (await get("/api/cluster/" + state.clusters[0].id)).json();

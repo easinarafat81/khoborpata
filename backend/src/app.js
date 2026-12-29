@@ -30,6 +30,29 @@ export function publicStory(s, { full = false } = {}) {
   };
 }
 
+// Home feed-এর হালকা story: ধীর নেটে (2.5KB/s) পুরো summary/autoSummary
+// পাঠালে timeout হয়। কার্ডের জন্য যতটুকু লাগে ততটুকুই; পুরো লেখা
+// /api/story/:id-তে। bodyText home-এ কখনো নয়।
+export function slimStory(s) {
+  const cut = (t, n) => {
+    const v = String(t || "");
+    return v.length > n ? v.slice(0, n).trimEnd() + "…" : v;
+  };
+  const a = ensureStorySummary(s);
+  return {
+    id: s.id, sourceId: s.sourceId, sourceName: s.sourceName, title: s.title,
+    summary: cut(s.summary, 180), imageUrl: s.imageUrl || null, url: s.url,
+    publishedAt: s.publishedAt, category: s.category, district: s.district || null,
+    own: !!s.own,
+    autoSummary: a ? {
+      text: cut(a.text, 360),
+      bullets: (a.bullets || []).slice(0, 3).map((b) => cut(b, 180)),
+      limited: !!a.limited, method: a.method || "extractive",
+    } : null,
+    bodyText: null,
+  };
+}
+
 function visibleStories(state) {
   const enabled = new Set(state.sources.filter((s) => s.enabled).map((s) => s.id));
   return state.stories
@@ -113,19 +136,32 @@ export async function handleRequest(request, state, env = {}, store = { persist:
     const breaking = pinned || (bigCluster ? byId.get(bigCluster.storyIds[bigCluster.storyIds.length - 1]) : stories[0] || null);
     const counts = {};
     for (const s of stories) counts[s.category] = (counts[s.category] || 0) + 1;
+    // অ্যাপের Feed schema-ই (generatedAt/sources/stories/clusters) — আগে
+    // latest/ownLatest ছিল, অ্যাপ stories না পেয়ে সফল response ফেলে
+    // "অফলাইন তথ্য" দেখাত। একই story দুবার নয় (union), সব slim।
+    const homeClusters = clusters.slice(0, 10);
+    const union = new Map();
+    const addStory = (s) => { if (s && !union.has(s.id)) union.set(s.id, s); };
+    addStory(breaking);
+    stories.slice(0, 20).forEach(addStory);
+    stories.filter((s) => s.own).slice(0, 10).forEach(addStory);
+    homeClusters.forEach((c) => c.storyIds.forEach((id) => addStory(byId.get(id))));
     return json({
       configVersion: state.configVersion,
-      breaking: breaking ? publicStory(breaking) : null,
-      latest: stories.slice(0, 20).map((s) => publicStory(s)),
-      clusters: clusters.slice(0, 10).map((c) => ({
+      generatedAt: toDhakaISO(new Date().toISOString()),
+      sources: state.sources.map((s) => ({ id: s.id, name: s.name, type: s.type, own: !!s.own, enabled: !!s.enabled })),
+      breakingId: breaking ? breaking.id : null,
+      stories: [...union.values()]
+        .sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)))
+        .map((s) => slimStory(s)),
+      clusters: homeClusters.map((c) => ({
         id: c.id, title: c.title, storyIds: c.storyIds, firstAt: c.firstAt, latestAt: c.latestAt,
         sourceCount: new Set(c.storyIds.map((id) => byId.get(id)?.sourceId)).size,
         sources: [...new Set(c.storyIds.map((id) => byId.get(id)?.sourceName).filter(Boolean))],
         autoSummary: ensureClusterSummary(c, byId),
       })),
-      ownLatest: stories.filter((s) => s.own).slice(0, 10).map((s) => publicStory(s)),
       categories: CATEGORIES.map((c) => ({ ...c, count: counts[c.id] || 0 })),
-    });
+    }, 200, { "cache-control": "public, max-age=60" });
   }
 
   if (method === "GET" && path === "/api/latest") {

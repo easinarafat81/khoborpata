@@ -135,4 +135,18 @@ class UpdateAndRefreshTest {
         assertTrue(idx in 0..5)
         assertEquals(idx, sourceAccentIndex("prothomalo", 6)) // স্থির
     }
+
+    @Test fun parseOldHomeSchema() {
+        // v1.2.0-র bug: /api/home-এ stories ছিল না, latest/ownLatest/breaking ছিল —
+        // parser ফাঁকা feed পেয়ে অ্যাপ "অফলাইন" দেখাত। এখন union + dedup।
+        val feed = FeedParser.parse(
+            """{"configVersion":2,
+              "breaking":{"id":"1","sourceId":"a","sourceName":"ক","title":"t1","summary":"","imageUrl":null,"url":"","publishedAt":"2026-12-29T09:00:00+06:00","category":"national","district":null,"own":false,"bodyText":null},
+              "latest":[{"id":"1","sourceId":"a","sourceName":"ক","title":"t1","summary":"","imageUrl":null,"url":"","publishedAt":"2026-12-29T09:00:00+06:00","category":"national","district":null,"own":false,"bodyText":null},
+                        {"id":"2","sourceId":"b","sourceName":"খ","title":"t2","summary":"","imageUrl":null,"url":"","publishedAt":"2026-12-29T08:00:00+06:00","category":"sports","district":null,"own":false,"bodyText":null}],
+              "ownLatest":[{"id":"3","sourceId":"own1","sourceName":"নিজের","title":"t3","summary":"","imageUrl":null,"url":"","publishedAt":"2026-12-29T07:00:00+06:00","category":"national","district":null,"own":true,"bodyText":null}],
+              "clusters":[]}""")
+        assertEquals(3, feed.stories.size)
+        assertEquals(3, feed.sources.size) // sources না থাকলে story থেকে তৈরি
+    }
 }

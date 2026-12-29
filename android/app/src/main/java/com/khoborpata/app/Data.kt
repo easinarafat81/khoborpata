@@ -64,9 +64,14 @@ object FeedParser {
             sources += Source(s.optString("id"), s.optString("name"), s.optString("type", "external"), s.optBoolean("enabled", true))
         }
         val stories = mutableListOf<Story>()
-        val ta = o.optJSONArray("stories")
-        if (ta != null) for (i in 0 until ta.length()) {
+        // /api/home-এর পুরোনো schema-তে stories ছিল না (latest/ownLatest/breaking) —
+        // সেটাও মেনে নেওয়া হয়, নইলে সফল response-ও ফেলে দিয়ে "অফলাইন" দেখাত।
+        val storyArrays = listOfNotNull(
+            o.optJSONArray("stories"), o.optJSONArray("latest"), o.optJSONArray("ownLatest"))
+        val seenIds = mutableSetOf<String>()
+        for (ta in storyArrays) for (i in 0 until ta.length()) {
             val s = ta.getJSONObject(i)
+            if (!seenIds.add(s.optString("id"))) continue
             fun str(key: String) = if (s.isNull(key)) "" else s.optString(key)
             stories += Story(
                 str("id"), str("sourceId"), str("sourceName"), str("title"),
@@ -74,6 +79,21 @@ object FeedParser {
                 categoryBn(str("category")), str("district"), s.optBoolean("own"), str("bodyText"),
                 parseAutoSummary(s)
             )
+        }
+        o.optJSONObject("breaking")?.let { b ->
+            if (seenIds.add(b.optString("id"))) {
+                fun bstr(key: String) = if (b.isNull(key)) "" else b.optString(key)
+                stories += Story(
+                    bstr("id"), bstr("sourceId"), bstr("sourceName"), bstr("title"),
+                    bstr("summary"), bstr("imageUrl"), bstr("url"), bstr("publishedAt"),
+                    categoryBn(bstr("category")), bstr("district"), b.optBoolean("own"),
+                    bstr("bodyText"), parseAutoSummary(b))
+            }
+        }
+        if (sources.isEmpty()) {
+            val seenSrc = mutableSetOf<String>()
+            for (st in stories) if (st.sourceId.isNotEmpty() && seenSrc.add(st.sourceId))
+                sources += Source(st.sourceId, st.sourceName, if (st.own) "own" else "external", true)
         }
         val clusters = mutableListOf<Cluster>()
         val ca = o.optJSONArray("clusters")

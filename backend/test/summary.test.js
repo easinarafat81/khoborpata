@@ -185,10 +185,8 @@ test("API: সব route-এ autoSummary; admin toggle default off ও regenerate
   assert.equal(config.aiSummary, false); // default off
 
   const home = await get("/api/home");
-  assert.ok(shape(home.breaking.autoSummary));
-  assert.ok(home.latest.every((s) => shape(s.autoSummary)));
+  assert.ok(home.stories.length >= 1 && home.stories.every((s) => shape(s.autoSummary)));
   assert.ok(home.clusters.length >= 1 && shape(home.clusters[0].autoSummary));
-  assert.ok(home.ownLatest.every((s) => shape(s.autoSummary)));
 
   const latest = await get("/api/latest");
   assert.ok(latest.stories.every((s) => shape(s.autoSummary)));

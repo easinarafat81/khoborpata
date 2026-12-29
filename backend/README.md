@@ -34,7 +34,7 @@ node --test test/*.test.js  # unit test
 |---|---|
 | `GET /api/config` | configVersion, ১৫ বিভাগ, ৬৪ জেলা, source তালিকা, breaking pin, mapping, **সর্বশেষ ingestion সময়, appUpdate manifest** |
 | `GET /api/app-update` | app update manifest `{versionCode, versionName, apkUrl, notes, mandatory}` + configVersion; `apkUrl: null` = update নেই |
-| `GET /api/home` | breaking, সর্বশেষ, cluster কার্ড, নিজের সাইটের খবর, বিভাগ count |
+| `GET /api/home` | অ্যাপের Feed schema (generatedAt/sources/stories/clusters, slim story, breakingId) — ধীর নেটের জন্য হালকা |
 | `GET /api/latest?limit=&source=&district=` | সময় অনুযায়ী খবর |
 | `GET /api/categories/:id` | বিভাগের খবর (id: national, politics, economy, trade-customs, international, district, sports, entertainment, technology, education, jobs, health, religion, history-feature, video) |
 | `GET /api/story/:id` | খবরের detail; নিজের হলে পুরো `bodyText`, বাইরের হলে null + মূল লিংক; একই ঘটনার অন্য source |

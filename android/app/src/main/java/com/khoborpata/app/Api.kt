@@ -5,6 +5,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.GZIPInputStream
 
 /**
  * Backend (Cloudflare Workers) এলে BuildConfig.API_BASE_URL বসবে।
@@ -28,18 +29,31 @@ object Api {
     /** Backend deploy হয়েছে কিনা (API_BASE_URL বসানো আছে কিনা)। */
     fun isConfigured(): Boolean = BuildConfig.API_BASE_URL.trim().isNotEmpty()
 
+    // ধীর নেটের জন্য (Easin-এর ফোনে 2.5KB/s দেখা গেছে): লম্বা timeout,
+    // gzip (home ~82KB -> ~17KB) আর একবার retry।
     private fun getText(path: String): String? {
         val base = BuildConfig.API_BASE_URL.trim()
         if (base.isEmpty()) return null
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection
-            conn.connectTimeout = 8000; conn.readTimeout = 8000
-            conn.setRequestProperty("Accept", "application/json")
-            conn.setRequestProperty("User-Agent", "Khoborpata/${BuildConfig.VERSION_NAME} (Android)")
-            if (conn.responseCode != 200) null
-            else conn.inputStream.bufferedReader().use { it.readText() }
-        } catch (e: Exception) { null } finally { conn?.disconnect() }
+        repeat(2) { attempt ->
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection
+                conn.connectTimeout = 20000; conn.readTimeout = 30000
+                conn.setRequestProperty("Accept", "application/json")
+                conn.setRequestProperty("Accept-Encoding", "gzip")
+                conn.setRequestProperty("User-Agent", "Khoborpata/${BuildConfig.VERSION_NAME} (Android)")
+                if (conn.responseCode == 200) {
+                    val raw = conn.inputStream
+                    val stream = if (conn.contentEncoding?.contains("gzip", true) == true)
+                        GZIPInputStream(raw) else raw
+                    return stream.bufferedReader().use { it.readText() }
+                }
+            } catch (e: Exception) {
+                // নিচে retry / null
+            } finally { conn?.disconnect() }
+            if (attempt == 0) try { Thread.sleep(800) } catch (e: Exception) { }
+        }
+        return null
     }
 
     fun loadSeed(context: Context): Feed {
