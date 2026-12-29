@@ -1,19 +1,20 @@
-# খবরপাতা Backend (v1.3.0)
+# খবরপাতা Backend (v1.4.0)
 
 অল-ইন-ওয়ান বাংলা নিউজ অ্যাপের backend: RSS/Atom + Google News sitemap ingestion,
 normalize, duplicate বাদ, একই ঘটনার cluster, JSON API, admin panel।
 **Deploy live** (২৯ ডিসেম্বর ২০২৬ থেকে): Cloudflare Worker `khoborpata-api`
 (nsdnirob.93 অ্যাকাউন্ট, workers.dev ঠিকানা `khoborpata-api.nsdnirob-93.workers.dev`),
-D1 `khoborpata-db`, ১৫ মিনিটের cron ingestion চলছে। অ্যাপের বর্তমান সংস্করণ
-v1.3.0 / versionCode 5; live update manifest-এ আগের প্রকাশিত 1.2.1 / code 4
-আছে (নতুন APK প্রকাশে admin API দিয়ে বদলাতে হবে)। বাইরের dependency নেই
-(Node 18+ / Cloudflare Workers)। এই repo-র বদল deploy না করা পর্যন্ত
-live-এ যায় না।
+D1 `khoborpata-db`, ১৫ মিনিটের cron ingestion চলছে। অ্যাপের শেষ প্রকাশিত
+সংস্করণ v1.3.0 / versionCode 5; live update manifest-এ আগের প্রকাশিত
+1.2.1 / code 4 আছে (নতুন APK প্রকাশে admin API দিয়ে বদলাতে হবে)।
+Backend code v1.4.0 (audit #৩৩/#৩৪/#৪২ + পূর্ণ audit-এর ঠিক) — **এই
+বদলগুলো এখনো deploy হয়নি**, deploy না করা পর্যন্ত live-এ আগের code-ই
+চলছে। বাইরের dependency নেই (Node 18+ / Cloudflare Workers)।
 
 ## সিদ্ধান্ত ও সীমানা (Easin, ২৯ ডিসেম্বর ২০২৬)
 
 - Deploy **nsdnirob.93** অ্যাকাউন্টে (Cloudflare ও Firebase দুটোই), ফ্রি serverless:
-  Cloudflare Workers + D1/KV + cron; Firebase Spark (Google login চালু; FCM/user sync পরে)।
+  Cloudflare Workers + D1 + cron (KV namespace তৈরি আছে, binding অব্যবহৃত বলে সরানো); Firebase Spark (Google login চালু; FCM/user sync পরে)।
 - ওই Cloudflare account-এর আগের **Patrika Pro license Worker (`patrika-pro-license`) ও অন্য Worker
   একদম ছোঁয়া যাবে না**। খবরপাতার আলাদা Worker **`khoborpata-api`**,
   আলাদা D1 database **`khoborpata-db`**, আলাদা KV namespace — সব তৈরি ও live।
@@ -38,22 +39,39 @@ node --test test/*.test.js  # unit test
 
 | Route | কাজ |
 |---|---|
-| `GET /api/config` | configVersion, ১৫ বিভাগ, ৬৪ জেলা, source তালিকা, breaking pin, mapping, **সর্বশেষ ingestion সময়, appUpdate manifest** |
+| `GET /api/config` | configVersion, ১৫ বিভাগ (**countসহ**), ৬৪ জেলা, source তালিকা (**health.status + storyCountসহ**, বন্ধগুলোসহ), breaking pin, **সর্বশেষ ingestion সময়, dataAsOf/seedGeneratedAt, appUpdate manifest** |
 | `GET /api/app-update` | app update manifest `{versionCode, versionName, apkUrl, notes, mandatory}` + configVersion; `apkUrl: null` = update নেই |
-| `GET /api/home` | অ্যাপের Feed schema (generatedAt/sources/stories/clusters, slim story, breakingId) — ধীর নেটের জন্য হালকা |
-| `GET /api/latest?limit=&source=&district=&category=` | সময় অনুযায়ী খবর; district/category/source filter একসঙ্গে চলে, `total`সহ; limit সর্বোচ্চ ১০০। district একরূপ বানানে (রাঙ্গামাটি) |
-| `GET /api/categories/:id` | বিভাগের খবর (id: national, politics, economy, trade-customs, international, district, sports, entertainment, technology, education, jobs, health, religion, history-feature, video) |
+| `GET /api/home` | অ্যাপের Feed schema (generatedAt/**dataAsOf/seedGeneratedAt**/sources **health+storyCountসহ**/stories/clusters, slim story, breakingId + **breakingPinned**, categories **countসহ**) — ধীর নেটের জন্য হালকা |
+| `GET /api/latest?limit=&source=&district=&category=&before=&offset=` | সময় অনুযায়ী খবর; filter একসঙ্গে চলে; limit সর্বোচ্চ ১০০; **pagination cursor** (`before=<nextCursor>`, offset-ও চলে), response-এ `total/limit/offset/hasMore/nextCursor`। district একরূপ বানানে (রাঙ্গামাটি); অজানা source/category 404 |
+| `GET /api/categories/:id?limit=&before=&offset=` | বিভাগের খবর + pagination (id: national, politics, economy, trade-customs, international, district, sports, entertainment, technology, education, jobs, health, religion, history-feature, video) |
 | `GET /api/story/:id` | খবরের detail; নিজের হলে পুরো `bodyText`, বাইরের হলে null + মূল লিংক; একই ঘটনার অন্য source |
 | `GET /api/cluster/:id` | তুলনা: প্রতিটি পত্রিকার headline/summary/সময়/মূল লিংক, timeline (প্রথম থেকে কত মিনিট পরে), মিলের শব্দ (`commonWords`), প্রতিটির আলাদা শব্দ (`uniqueWords`) |
-| `GET /api/sources` | source + health (শেষ সফল/ব্যর্থ, item সংখ্যা) |
-| `GET /api/search?q=` | headline/summary-তে খোঁজা |
+| `GET /api/sources` | সব source (বন্ধসহ) + `health {ok,status,itemCount,lastSuccessAt,lastAttemptAt,error}` (status: ok/error/empty/stale/disabled/url-todo/never-run; health কখনো null নয়) + `storyCount` |
+| `GET /api/search?q=&limit=&before=&offset=` | headline/summary/autoSummary/source/জেলায় খোঁজা, **বাংলা রূপভেদ fold** (য়/য, ং/ঙ, ড়/ড, ণ/ন, ী/ি, অঙ্ক — দুই দিকেই), একাধিক শব্দে AND, paginationসহ |
 | `GET /admin` | static admin পাতা |
 | `GET/POST/DELETE /api/admin/*` | token-protected (`Authorization: Bearer <ADMIN_TOKEN>`, constant-time তুলনা): source on/off, ব্রেকিং pin (`DELETE /api/admin/breaking`-এ pin মোছা), takedown, বিভাগ mapping (`DELETE /api/admin/category-mapping` `{raw}`-এ mapping মোছা + recategorize), push queue, **AI সামারি toggle + সামারি regenerate, app-update manifest** (`POST /api/admin/app-update`)। **প্রতিটি বদলে configVersion বাড়ে** |
 
 Public GET route-গুলোতে `ETag` থাকে; `If-None-Match` মিললে `304` (body নেই)।
-`/admin` পাতা ও অজানা route-এর 404-এ D1 state load হয় না। Admin পাতায়
-feed-এর মান `textContent` দিয়ে বসে (XSS নয়) আর token শুধু পাতার
-memory-তে থাকে (sessionStorage-এ নয়)।
+`HEAD` = GET-এর header, body ছাড়া। `/admin` পাতা ও অজানা route-এর
+404-এ D1 state load হয় না। Admin পাতায় feed-এর মান `textContent`
+দিয়ে বসে (XSS নয়) আর token শুধু পাতার memory-তে থাকে
+(sessionStorage-এ নয়)। Admin UI সম্পূর্ণ: source on/off, mapping
+বসানো/মোছা, ব্রেকিং pin বসানো/তোলা, takedown, push queue,
+**app-update প্রকাশ/বন্ধ ফর্ম, AI toggle, সামারি regenerate
+(খবর/cluster/সব)**।
+
+**CORS:** public API শুধু পড়ার ও credential-হীন বলে public GET-এ
+`access-control-allow-origin: *` রাখা হয়েছে (সংবেদনশীল তথ্য নেই,
+ওয়েব থেকে পড়া আটকানোর কারণ নেই)। Admin route-এ CORS নেই —
+cross-origin browser admin response পড়তে পারে না, preflight 403।
+
+**Admin rate limit:** IP-ভিত্তিক in-memory — ৫ মিনিটে ১০টি ভুল token
+বা ৬০০ admin request ছাড়ালে `429` + `retry-after`। সৎ সীমা: প্রতি
+Worker isolate-এর memory, isolate বদলালে হিসাব শূন্য; অনেক IP-র
+আক্রমণ এতে আটকায় না (KV eventual consistency + লেখার quota-য় আরও
+দুর্বল হতো)। আসল সুরক্ষা শক্ত `ADMIN_TOKEN` + constant-time তুলনা;
+কঠোর সীমা চাইলে Cloudflare dashboard-এ `/api/admin/*`-এ Rate
+Limiting rule বসাতে হবে।
 
 ## App update manifest ও config sync
 
@@ -145,8 +163,10 @@ memory-তে থাকে (sessionStorage-এ নয়)।
 - **বাইরের পত্রিকা:** শুধু feed-এর summary/description যতটা এসেছে তা থেকে
   (description না থাকলে আগের ≤২৮০ অক্ষরের `summary`-ই ইনপুট)। পুরো লেখা
   scrape করে বা feed-এর `content:encoded` পুরো body থেকে সামারি বানানো হয় না।
-- **তথ্য কম হলে** (ইনপুট <৪০০ অক্ষর বা bullet <৩):
-  সামারি ছোট হয় ও `limited: true` — অ্যাপে "সীমিত তথ্যের ভিত্তিতে" দেখানোর জন্য।
+- **তথ্য সত্যিই কম হলে** (মোট বাছা বাক্য ৩-এর কম, খালি, বা শুধু কাটা
+  excerpt): `limited: true` — অ্যাপে "সীমিত তথ্যের ভিত্তিতে" chip-এর জন্য।
+  ৩+ বাক্যের পূর্ণাঙ্গ সামারিতে chip নয় (আগে ৫ বাক্যের কম হলেই chip
+  আসত বলে প্রায় সব কার্ডেই থাকত, অর্থ হারাত — audit #৪২)।
   sitemap/ঢাকা পোস্টের মতো headline-only খবরে `text: ""`, `bullets: []`, `limited: true`
   (বানানো তথ্য নয়)। শুধু কাটা excerpt বাক্য থাকলে সেটাই `…`সহ limited সামারি হয়।
 - **Cluster যৌথ সামারি:** সব পত্রিকার summary/autoSummary মিলিয়ে; একাধিক পত্রিকায়
@@ -199,6 +219,16 @@ queue থেকে FCM পাঠানো পরে যুক্ত হবে।
   প্রতি source ~৪৫ মিনিটে একবার। একবারে সব source টানা হয় না। Shard ঘূর্ণন
   সমান (epoch-এর ১৫-মিনিট খণ্ড ধরে ০,১,২,০…), আর কোন source কোন shard-এ তা
   source id-র hash-এ স্থির — source on/off বা তালিকার ক্রমে ভাগ বদলায় না।
+- Cluster: **centroid-ভিত্তিক মিল** (শৃঙ্খল A~B, B~C-তে আলাদা ঘটনা
+  মেশে না), **স্থির id** সবচেয়ে পুরোনো সদস্য story-ভিত্তিক (সদস্য
+  যোগ/বাদে id এক; anchor-টাই মুছে গেলে পরের rebuild-এ id বদলাতে
+  পারে — স্থায়ী registry ছাড়া এড়ানো যায় না), তুলনার মিল/পার্থক্যে
+  stemmer (ছাড়াবে/ছাড়াতে একই মূল)। জানালা প্রথম সদস্য থেকে ৪৮ ঘণ্টা।
+- Health: ০-item source `ok:false, status:"empty"`; বন্ধ/URL-হীন/
+  ব্যর্থ/বাসি (৪ ঘণ্টা+ সফল নয়) আলাদা status — home/config/sources-এ।
+  তারিখহীন বাইরের খবর ingestion-এ বাদ; ভবিষ্যতের তারিখ clamp হয়।
+  পুরোনো খবর মোছা `datetime(published_at)` তুলনায় (string নয়)।
+  `USER_AGENT`-এ ব্যক্তিগত email নেই (`KhoborPataBot/1.4`)।
 - বিভাগ: শিরোনামে শক্তিশালী trade শব্দ (কাস্টমস/আমদানি/রপ্তানি/বন্দর/শুল্ক)
   থাকলে trade-customs (raw বিভাগ যাই বলুক); বাকিটা শব্দ-সীমানা ও ওজনভিত্তিক
   scoring (দলিল/গান্ধী জাতীয় substring ভুল নয়, একা "টাকা" অর্থনীতি নয়)।
@@ -215,8 +245,9 @@ queue থেকে FCM পাঠানো পরে যুক্ত হবে।
 
 ## Deploy (live; নতুন deploy Easin-এর অনুমতিতে)
 
-Worker `khoborpata-api`, D1 `khoborpata-db`, KV namespace ও `ADMIN_TOKEN`
-secret ইতিমধ্যে তৈরি ও live; id-গুলো `wrangler.toml`-এ বসানো আছে
+Worker `khoborpata-api`, D1 `khoborpata-db` ও `ADMIN_TOKEN`
+secret ইতিমধ্যে তৈরি ও live; id `wrangler.toml`-এ বসানো আছে
+(KV namespace তৈরি আছে কিন্তু binding সরানো — code-এ ব্যবহার নেই)
 (Patrika-র Worker/সম্পদ ছোঁয়া যাবে না)। Code বদলের পর নতুন deploy:
 
 ```bash
@@ -243,4 +274,4 @@ Firebase: আলাদা project তৈরি, Google login চালু; FCM p
 - `src/worker.js` — Cloudflare Worker entry (fetch + scheduled)
 - `dev/server.js` — local Node dev server
 - `scripts/ingest.mjs` — আসল ingestion করে `seed.json`
-- `schema.sql`, `wrangler.toml`, `test/backend.test.js`, `test/summary.test.js`, `test/audit-fixes.test.js`, `seed.json`
+- `schema.sql`, `wrangler.toml`, `test/backend.test.js`, `test/summary.test.js`, `test/audit-fixes.test.js`, `test/v140-audit.test.js`, `seed.json`

@@ -25,7 +25,7 @@ export function stripHtml(s = "") {
     String(s)
       .replace(/<script[\s\S]*?<\/script>/gi, " ")
       .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<\/(p|div|li|h[1-6]|tr|blockquote)>/gi, "\n")
+      .replace(/<\/(p|div|li|h[1-6]|tr|td|th|blockquote)>/gi, "\n")
       .replace(/<br\s*\/?>/gi, "\n")
       .replace(/<[^>]+>/g, " ")
   )
@@ -67,7 +67,8 @@ function firstImage(block, htmlFields) {
     attr(block, "enclosure", "url"),
     tagText(block, ["image:loc", "media:content"]),
   ];
-  for (const c of candidates) if (/^https?:\/\//i.test(c) && !/\.mp4($|\?)/i.test(c)) return c;
+  for (const c of candidates)
+    if (/^https?:\/\//i.test(c) && !/\.(mp4|mp3|mov|webm|m4a)($|\?)/i.test(c)) return c;
   for (const html of htmlFields) {
     const m = String(html || "").match(/<img\b[^>]*\bsrc\s*=\s*"([^"]+)"/i) ||
       String(html || "").match(/<img\b[^>]*\bsrc\s*=\s*'([^']+)'/i);

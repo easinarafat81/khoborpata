@@ -38,7 +38,7 @@ const MONTHS = ["জানুয়ারি", "ফেব্রুয়ার�
 
 // \p{M} জরুরি: বাংলা কার/মাত্রা combining mark — বাদ গেলে শব্দ ভেঙে যায়
 export function normWords(text) {
-  return String(text || "").toLowerCase()
+  return String(text || "").normalize("NFC").toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim().split(" ").filter(Boolean);
 }
 
@@ -48,16 +48,39 @@ export function normWords(text) {
 // duplicate/headline-মিল — দুটোতেই এই একই stemmer। সাবধানি নিয়ম:
 // শুধু বাংলা শব্দ, stem অন্তত ২ অক্ষর, সর্বোচ্চ ২ ধাপ (বেড়েছে->বেড়ে->বেড়)।
 const STEM_SUFFIXES = [
-  "দেরকে", "গুলোকে", "গুলোর", "য়েছেন", "য়েছে", "গুলো", "গুলি", "খানাকে",
+  "দেরকে", "গুলোকে", "গুলোর", "গুলো", "গুলি", "খানাকে",
   "দের", "থেকে", "ছিলেন", "ছেন", "ছিল", "লেন", "বেন", "খানা", "খানি",
+  // ক্রিয়ার রূপভেদ এক মূলে (audit #৩৩: ছাড়াবে/ছাড়াতে/ছাড়াচ্ছে/ছাড়িয়েছে
+  // সবই ছাড়; পাঠাবে/পাঠাতে/পাঠালো/পাঠিয়েছে সবই পাঠ) — তুলনা পাতায়
+  // এগুলো "পার্থক্য" হিসেবে দেখাত। লম্বা প্রত্যয় আগে, নইলে িয়েছে-র
+  // ভেতরের য়েছে আগে মিলে ছাড়িয়েছে -> ছাড়ি হয়ে যায়।
+  "াচ্ছেন", "াচ্ছে", "ায়েছেন", "ায়েছে", "িয়েছেন", "িয়েছে",
+  "য়েছেন", "য়েছে", "চ্ছেন", "চ্ছে", "ালেন", "ালো", "াবেন", "াবে", "াতে",
   // "ের" = ে+র (জনের, ট্রাকের) — স্বতন্ত্র "এর" (এ+র) নয়, সেটা মিলতই না
   "তে", "কে", "রা", "ের", "য়ে", "ছে", "লো", "লাম", "বে", "টি", "টা", "য়", "ে", "র",
 ];
-// তে-বিভক্তি নয়, শব্দেরই অংশ ত+ে (রাত+ে, হাত+ে)
-const STEM_EXCEPTIONS = { "রাতে": "রাত", "হাতে": "হাত", "ভাতে": "ভাত", "জাতে": "জাত" };
+// তে-বিভক্তি নয়, শব্দেরই অংশ ত+ে (রাত+ে, হাত+ে); অনিয়মিত ক্রিয়া
+// (নেবে/নিতে, দেবে/দিতে, যাবে/যেতে, হবে/হতে, পাবে/পেতে, খাবে/খেতে)
+const STEM_EXCEPTIONS = {
+  "রাতে": "রাত", "হাতে": "হাত", "ভাতে": "ভাত", "জাতে": "জাত",
+  "নিতে": "নে", "দিতে": "দে", "যেতে": "যা", "হবে": "হয়", "হতে": "হয়",
+  "পেতে": "পা", "খেতে": "খা",
+};
 export function stemWord(word) {
   let w = String(word || "");
-  if (!/[\u0980-\u09FF]/.test(w)) return w; // সংখ্যা/ইংরেজি অপরিবর্তিত
+  if (!/[\u0980-\u09FF]/.test(w)) {
+    // ইংরেজি headline-এও রূপভেদ মেলানো (killed/killing, ferries/ferry);
+    // সংখ্যা ও ছোট শব্দ অপরিবর্তিত
+    if (/^[a-z]+$/.test(w)) {
+      if (w.length > 5 && w.endsWith("ies")) return w.slice(0, -3) + "y";
+      if (w.length > 6 && w.endsWith("ing")) return w.slice(0, -3);
+      if (w.length > 5 && w.endsWith("ed")) return w.slice(0, -2);
+      if (w.length > 5 && w.endsWith("es")) return w.slice(0, -2);
+      if (w.length > 4 && w.endsWith("s") && !/(ss|us|is)$/.test(w))
+        return w.slice(0, -1);
+    }
+    return w;
+  }
   if (STEM_EXCEPTIONS[w]) return STEM_EXCEPTIONS[w];
   for (let step = 0; step < 2 && w.length >= 4; step++) {
     const suf = STEM_SUFFIXES.find((s) => {
@@ -84,7 +107,7 @@ export function stemWord(word) {
 export const STOP_STEMS = new Set([
   "আজক", "কারণ", "বিরুদ্ধ", "বিষয়", "সম্পর্ক", "বাংলাদেশ", "বল", "কর",
   "জানি", "জানা", "হয়", "রয়ে", "রয়", "থাক", "যা", "আস", "গে", "এসে",
-  "পে", "দি", "নি", "উঠে", "নেমে",
+  "পে", "দি", "নি", "উঠে", "নেমে", "হচ্", "যাচ্", "গি",
 ]);
 
 const contentWords = (text) =>
@@ -290,8 +313,11 @@ export function summarizeText({ title = "", text = "", crossSource = null } = {}
   const bulletPicks = pick(rest, Math.min(5, rest.length), textPicks);
 
   const bullets = bulletPicks.sort(byPosition).map((s) => s.text);
-  // limited = সত্যিই তথ্য কম (মোট বাছা বাক্য ৫-এর কম), অক্ষর-সংখ্যা নয়
-  const limited = textPicks.length + bullets.length < 5;
+  // limited = সত্যিই তথ্য কম (audit #৪২): আগে ৫ বাক্যের কম হলেই chip
+  // আসত বলে প্রায় সব কার্ডেই "সীমিত তথ্যের ভিত্তিতে" থাকত, অর্থ হারাত।
+  // এখন মোট বাছা বাক্য ৩-এর কম (বা খালি/কাটা excerpt — ওপরে) হলেই
+  // limited; ৩-৪ বাক্যের পূর্ণাঙ্গ "এক নজরে"-তে chip নয়।
+  const limited = textPicks.length + bullets.length < 3;
   return {
     text: textPicks.sort(byPosition).map((s) => s.text).join(" "),
     bullets,
@@ -363,7 +389,8 @@ export function summaryHash(str) {
 }
 // সামারি algorithm বদলালে version বাড়াতে হবে — hash বদলে গেলে পরের
 // ingestion-এ D1-র পুরোনো cache সামারি নতুন নিয়মে আবার তৈরি হয়।
-export const SUMMARY_VERSION = 2;
+// v3: limited-এর সংজ্ঞা বদল (audit #৪২) + stemmer-এ ক্রিয়া/ইংরেজি রূপভেদ
+export const SUMMARY_VERSION = 3;
 export const storySummaryHash = (story, inputOverride = null) =>
   summaryHash(`v${SUMMARY_VERSION}\n${story ? story.title : ""}\n${inputOverride != null ? inputOverride : storySummaryInput(story)}`);
 

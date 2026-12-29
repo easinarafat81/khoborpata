@@ -4,7 +4,7 @@
 //         appUpdate{versionCode,versionName,apkUrl,notes,mandatory}}
 // store.persist(state, change) দিয়ে admin বদল সংরক্ষিত হয় (D1 বা memory)।
 import { CATEGORIES, CATEGORY_IDS, DEFAULT_APP_UPDATE, DISTRICTS, normalizeAppUpdate } from "./config.js";
-import { clusterComparison, mapCategory, toDhakaISO } from "./normalize.js";
+import { clusterComparison, compareStoriesDesc, mapCategory, toDhakaISO } from "./normalize.js";
 import {
   AI_MAX_CALLS_PER_RUN, ensureClusterSummary, ensureStorySummary,
   storySummaryHash, summarizeCluster, summarizeStorySmart,
@@ -12,11 +12,23 @@ import {
 import { ADMIN_HTML } from "./admin-page.js";
 import { normalizeDistrictName } from "./districts.js";
 
-const json = (data, status = 200, extra = {}) =>
+// CORS (audit #৩৪): public API শুধু পড়ার, কোনো credential/cookie নেই,
+// খবর headline+summary+link — তাই public GET-এ "*" রাখা যুক্তিসংগত
+// (native app-এর CORS লাগে না, কিন্তু ওয়েব থেকে পড়া আটকানোর কারণ
+// নেই; সংবেদনশীল তথ্যও নেই)। Admin route-এ CORS একদম নয়: admin পাতা
+// same-origin, cross-origin browser admin response পড়তেই পারবে না।
+const json = (data, status = 200, extra = {}, { cors = true } = {}) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", ...extra },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "x-content-type-options": "nosniff",
+      ...(cors ? { "access-control-allow-origin": "*" } : {}),
+      ...extra,
+    },
   });
+const adminJson = (data, status = 200, extra = {}) =>
+  json(data, status, { "cache-control": "no-store", ...extra }, { cors: false });
 
 // --- ETag / If-None-Match (audit #২৯) ---
 // আগে ETag পাঠানো হলেও If-None-Match মানা হতো না — প্রতি poll-এ পুরো
@@ -66,6 +78,159 @@ export function constantTimeEqual(a, b) {
   return diff === 0 && x.length > 0;
 }
 
+// --- Admin rate limit (audit #৩৪) ---
+// IP-ভিত্তিক in-memory সীমা: ৫ মিনিটে ১০টি ভুল token চেষ্টা বা মোট
+// ৬০০ admin request ছাড়ালে 429। সৎ সীমা: এটা প্রতি Worker isolate-এর
+// memory-তে থাকে — isolate বদলালে/নতুন isolate এলে হিসাব শূন্য থেকে
+// শুরু হয়, আর অনেক IP থেকে আক্রমণ এতে আটকায় না। KV দিয়ে করলে
+// eventual consistency + লেখার quota-র কারণে আরও দুর্বল হতো। আসল
+// সুরক্ষা শক্ত ADMIN_TOKEN + constant-time তুলনা; কঠোর সীমা চাইলে
+// Cloudflare dashboard-এ /api/admin/* পথে Rate Limiting rule বসাতে
+// হবে (deploy-এর বাইরের সিদ্ধান্ত, README-তে লেখা আছে)।
+export function createAdminRateLimiter({
+  windowMs = 5 * 60_000, maxFailures = 10, maxRequests = 600,
+} = {}) {
+  const buckets = new Map(); // ip -> {failures:[ts], requests:[ts]}
+  const prune = (arr, now) => {
+    while (arr.length && now - arr[0] >= windowMs) arr.shift();
+    return arr;
+  };
+  const bucket = (ip) => {
+    if (!buckets.has(ip)) {
+      // memory সীমা: অনেক IP এলে পুরোনো bucket ফেলে দেওয়া হয়
+      if (buckets.size >= 5000) buckets.delete(buckets.keys().next().value);
+      buckets.set(ip, { failures: [], requests: [] });
+    }
+    return buckets.get(ip);
+  };
+  return {
+    /** request গুনে সীমা ছাড়ালে {blocked:true, retryAfterSec} */
+    check(ip, now = Date.now()) {
+      const b = bucket(ip);
+      prune(b.failures, now);
+      prune(b.requests, now);
+      b.requests.push(now);
+      const over = b.failures.length >= maxFailures
+        ? b.failures[0] : b.requests.length > maxRequests ? b.requests[0] : null;
+      if (over == null) return { blocked: false };
+      return { blocked: true,
+        retryAfterSec: Math.max(1, Math.ceil((over + windowMs - now) / 1000)) };
+    },
+    recordFailure(ip, now = Date.now()) {
+      prune(bucket(ip).failures, now).push(now);
+    },
+    recordSuccess(ip) {
+      const b = buckets.get(ip);
+      if (b) b.failures = [];
+    },
+  };
+}
+const defaultAdminRateLimiter = createAdminRateLimiter();
+function clientIp(request) {
+  return request.headers.get("cf-connecting-ip") ||
+    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+    "unknown";
+}
+
+// --- Search বাংলা রূপভেদ normalization (audit #৪২) ---
+// query ও খবরের লেখা দুই দিকেই একই fold: য়/য, ং/ঙ, ড়/ড, ঢ়/ঢ, ণ/ন,
+// ী/ি, ূ/ু, চন্দ্রবিন্দু বাদ, বাংলা/ইংরেজি অঙ্ক এক, ZWJ/ZWNJ বাদ।
+// ফলে "বাঙলা" লিখলেও "বাংলা", "হয়" লিখলেও "হয" বানানের খবর মেলে।
+export function foldSearchText(text) {
+  return String(text || "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[\u200c\u200d]/g, "")
+    .replace(/য়/g, "য").replace(/ড়/g, "ড").replace(/ঢ়/g, "ঢ")
+    .replace(/ং/g, "ঙ").replace(/ণ/g, "ন")
+    .replace(/ী/g, "ি").replace(/ূ/g, "ু")
+    .replace(/ঁ/g, "")
+    .replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
+}
+
+// --- Pagination cursor (audit #৪২) ---
+// before=<cursor>: আগের পাতার শেষ খবরের (publishedAt, id) অবস্থান;
+// নতুন খবর ঢুকলেও পাতা সরে না (offset-এ সরে)। offset-ও চলে
+// (সহজ client-এর জন্য), দুটো থাকলে cursor জেতে। Response-এ
+// total/limit/offset/hasMore/nextCursor থাকে।
+function encodeCursor(story) {
+  const raw = JSON.stringify({ p: story.publishedAt || null, i: story.id });
+  const bytes = new TextEncoder().encode(raw);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function decodeCursor(value) {
+  try {
+    const b64 = String(value).replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed.i !== "string" || !parsed.i ||
+        parsed.i.length > 100 ||
+        (parsed.p !== null && !Number.isFinite(Date.parse(parsed.p))))
+      return null;
+    return { publishedAt: parsed.p, id: parsed.i };
+  } catch {
+    return null;
+  }
+}
+/** ফেরত {page, error} — page: {items,total,limit,offset,hasMore,nextCursor} */
+function paginate(list, url, limit) {
+  const before = url.searchParams.get("before");
+  const offsetRaw = url.searchParams.get("offset");
+  let start = 0;
+  if (before) {
+    const cursor = decodeCursor(before);
+    if (!cursor) return { error: "bad-cursor" };
+    start = list.findIndex((s) => compareStoriesDesc(s, cursor) > 0);
+    if (start === -1) start = list.length;
+  } else if (offsetRaw !== null && offsetRaw !== "") {
+    if (!/^\d+$/.test(offsetRaw)) return { error: "bad-offset" };
+    start = Math.min(parseInt(offsetRaw, 10), 100_000);
+  }
+  const items = list.slice(start, start + limit);
+  const hasMore = start + items.length < list.length;
+  return { page: {
+    items, total: list.length, limit, offset: start, hasMore,
+    nextCursor: hasMore && items.length ? encodeCursor(items[items.length - 1]) : null,
+  } };
+}
+const pageFields = (page) => ({
+  total: page.total, limit: page.limit, offset: page.offset,
+  hasMore: page.hasMore, nextCursor: page.nextCursor,
+});
+
+// --- Source health-এর সৎ অবস্থা (audit #৪২, #১৮/#২২ backend দিক) ---
+// ok=true শুধু সত্যিই খবর আসছে এমন source-এ। বন্ধ/URL-হীন/কখনো
+// চলেনি/ব্যর্থ/০-item/বাসি — প্রতিটার আলাদা status, যাতে অ্যাপ মৃত বা
+// বন্ধ source স্বাভাবিকের মতো না দেখায়। itemCount = শেষ ingestion-এ
+// পাওয়া খবর; storyCount (আলাদা field) = এখন DB-তে দৃশ্যমান খবর।
+export function sourceHealthView(source, health, nowMs = Date.now()) {
+  const h = health || {};
+  const base = {
+    ok: false, status: "never-run",
+    itemCount: h.itemCount || 0,
+    lastSuccessAt: h.lastSuccessAt || null,
+    lastAttemptAt: h.lastAttemptAt || null,
+    latestItemAt: h.latestItemAt || null,
+    error: null,
+  };
+  if (!source.enabled)
+    return { ...base, status: source.url ? "disabled" : "url-todo" };
+  if (!source.url) return { ...base, status: "url-todo" };
+  if (!h.lastAttemptAt && !h.lastSuccessAt) return base;
+  const failedLast = h.error && h.error !== "no-items" &&
+    (!h.lastSuccessAt || String(h.lastAttemptAt || "") > String(h.lastSuccessAt));
+  if (failedLast) return { ...base, status: "error", error: h.error };
+  if (!h.itemCount)
+    return { ...base, status: "empty", error: h.error || "no-items" };
+  // cron প্রতি source ~৪৫ মিনিটে; ৪ ঘণ্টা সফল না হলে বাসি/মৃত ধরা হয়
+  if (!h.lastSuccessAt || nowMs - Date.parse(h.lastSuccessAt) > 4 * 3600_000)
+    return { ...base, status: "stale", error: h.error || null };
+  return { ...base, ok: true, status: "ok" };
+}
+
 // --- হালকা route (audit #২৯) ---
 // /admin পাতা, OPTIONS, অজানা route-এর 404, ভুল বিভাগ, q-ছাড়া search —
 // এগুলোর জন্য D1 থেকে পুরো state (শত শত story bodyTextসহ) টানার দরকার
@@ -80,7 +245,8 @@ const PUBLIC_GET_ROUTES = [
 export function isLightRequest(request) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/$/, "") || "/";
-  const method = request.method.toUpperCase();
+  const rawMethod = request.method.toUpperCase();
+  const method = rawMethod === "HEAD" ? "GET" : rawMethod;
   if (method === "OPTIONS") return true;
   if (method === "GET" && path === "/admin") return true;
   if (path.startsWith("/api/admin/")) return false; // auth + state লাগে
@@ -147,18 +313,53 @@ function visibleStories(state) {
   const enabled = new Set(state.sources.filter((s) => s.enabled).map((s) => s.id));
   return state.stories
     .filter((s) => enabled.has(s.sourceId) && !s.takenDown)
-    .sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
+    .sort(compareStoriesDesc);
 }
 
 function visibleClusters(state, stories) {
-  const ids = new Set(stories.map((s) => s.id));
+  const byId = new Map(stories.map((s) => [s.id, s]));
   return state.clusters
     .map((c) => {
-      const storyIds = c.storyIds.filter((id) => ids.has(id));
-      // সদস্য বাদ গেলে (takedown/source off) cache সামারি বাতিল — আবার তৈরি হবে
-      return { ...c, storyIds, autoSummary: storyIds.length === c.storyIds.length ? c.autoSummary : null };
+      const storyIds = c.storyIds.filter((id) => byId.has(id))
+        .sort((a, b) => compareStoriesDesc(byId.get(b), byId.get(a)));
+      if (storyIds.length < 2) return null;
+      const members = storyIds.map((id) => byId.get(id));
+      return {
+        ...c,
+        storyIds,
+        // anchor (প্রথম সদস্য) takedown/source-off হলে তার headline
+        // শিরোনামে থাকবে না — সবচেয়ে পুরোনো দৃশ্যমান সদস্যেরটা বসে
+        title: byId.has(c.storyIds[0]) ? c.title : members[0].title,
+        firstAt: members[0].publishedAt,
+        latestAt: members[members.length - 1].publishedAt,
+        sourceCount: new Set(members.map((m) => m.sourceId)).size,
+        // সদস্য বাদ গেলে cache সামারি বাতিল — আবার তৈরি হবে
+        autoSummary: storyIds.length === c.storyIds.length ? c.autoSummary : null,
+      };
     })
-    .filter((c) => c.storyIds.length >= 2);
+    .filter(Boolean);
+}
+
+/** দৃশ্যমান খবরের সংখ্যা বিভাগ ও source অনুযায়ী (chip/কার্ডের আসল সংখ্যা) */
+function storyCounts(state) {
+  const enabled = new Set(state.sources.filter((s) => s.enabled).map((s) => s.id));
+  const byCategory = {}, bySource = {};
+  for (const s of state.stories) {
+    if (!enabled.has(s.sourceId) || s.takenDown) continue;
+    byCategory[s.category] = (byCategory[s.category] || 0) + 1;
+    bySource[s.sourceId] = (bySource[s.sourceId] || 0) + 1;
+  }
+  return { byCategory, bySource };
+}
+
+/** Public source আকার: health অবস্থা + দৃশ্যমান খবরের সংখ্যাসহ (#১৮/#২২) */
+function sourceView(state, source, counts, nowMs = Date.now()) {
+  return {
+    id: source.id, name: source.name, type: source.type,
+    own: !!source.own, enabled: !!source.enabled,
+    storyCount: counts.bySource[source.id] || 0,
+    health: sourceHealthView(source, (state.health || {})[source.id], nowMs),
+  };
 }
 
 // পুরোনো state-এ appUpdate না থাকলে/ভাঙা থাকলে default (apkUrl null = update নেই)
@@ -179,10 +380,25 @@ function ingestionTimes(state) {
 }
 
 export async function handleRequest(request, state, env = {}, store = { persist: async () => {} }) {
+  // HEAD = GET-এর header, body ছাড়া (monitor/uptime check-এর জন্য)
+  if (request.method.toUpperCase() === "HEAD") {
+    const getRequest = new Request(request.url, { method: "GET", headers: request.headers });
+    const res = await handleRequestInner(getRequest, state, env, store);
+    return new Response(null, { status: res.status, headers: res.headers });
+  }
+  return handleRequestInner(request, state, env, store);
+}
+
+async function handleRequestInner(request, state, env = {}, store = { persist: async () => {} }) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/$/, "") || "/";
   const method = request.method.toUpperCase();
-  if (method === "OPTIONS") return new Response(null, { headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization,content-type", "access-control-allow-methods": "GET,POST,DELETE,OPTIONS" } });
+  if (method === "OPTIONS") {
+    // Admin route-এ CORS preflight-এর অনুমতি নেই (ওপরে CORS মন্তব্য)
+    if (path.startsWith("/api/admin/"))
+      return adminJson({ error: "cors-not-allowed" }, 403);
+    return new Response(null, { headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization,content-type", "access-control-allow-methods": "GET,POST,DELETE,OPTIONS" } });
+  }
 
   // হালকা route: state ছাড়াই উত্তর (Worker D1 load এড়ায়, audit #২৯)
   if (isLightRequest(request)) {
@@ -221,15 +437,24 @@ export async function handleRequest(request, state, env = {}, store = { persist:
 
   // ---------- Public API ----------
   if (method === "GET" && path === "/api/config") {
+    const counts = storyCounts(state);
     return jsonWithEtag(request, {
       configVersion: state.configVersion,
       generatedAt: toDhakaISO(new Date().toISOString()),
-      categories: CATEGORIES,
+      // বিভাগের আসল খবর-সংখ্যা (শূন্য বিভাগও count:0সহ থাকে, #১৮)
+      categories: CATEGORIES.map((c) => ({ ...c, count: counts.byCategory[c.id] || 0 })),
       districts: DISTRICTS,
-      sources: state.sources.map((s) => ({ id: s.id, name: s.name, type: s.type, own: !!s.own, enabled: !!s.enabled })),
+      // health অবস্থা + storyCountসহ — মৃত/বন্ধ source অ্যাপ দেখাতে পারবে (#২২)
+      sources: state.sources.map((src) => sourceView(state, src, counts)),
       breakingPinId: state.breakingPinId || null,
-      categoryMappings: state.categoryMappings || {},
+      // categoryMappings admin-এর অভ্যন্তরীণ তথ্য — public config-এ নয়
       aiSummary: !!state.aiSummary, // Workers AI সামারি toggle (default off)
+      // Seed/data তারিখ নির্দেশ (#৪২): dataAsOf = খবর কতটা টাটকা
+      // (শেষ সফল ingestion), seedGeneratedAt = seed data হলে তার
+      // তৈরির সময় (live ingestion data-তে null) — অ্যাপ পুরোনো seed
+      // খবরকে টাটকা বলে দেখাবে না
+      dataAsOf: ingestionTimes(state).lastIngestionAt,
+      seedGeneratedAt: state.seedGeneratedAt || null,
       // auto-refresh/config sync: configVersion বদলালে config আবার টানতে হবে;
       // lastIngestionAt দেখে অ্যাপ বুঝবে খবর কতটা টাটকা (null = এখনো ingestion হয়নি)
       ...ingestionTimes(state),
@@ -252,8 +477,7 @@ export async function handleRequest(request, state, env = {}, store = { persist:
     const pinned = state.breakingPinId ? byId.get(state.breakingPinId) : null;
     const bigCluster = clusters.find((c) => (c.sourceCount || c.storyIds.length) >= 3);
     const breaking = pinned || (bigCluster ? byId.get(bigCluster.storyIds[bigCluster.storyIds.length - 1]) : stories[0] || null);
-    const counts = {};
-    for (const s of stories) counts[s.category] = (counts[s.category] || 0) + 1;
+    const counts = storyCounts(state);
     // অ্যাপের Feed schema-ই (generatedAt/sources/stories/clusters) — আগে
     // latest/ownLatest ছিল, অ্যাপ stories না পেয়ে সফল response ফেলে
     // "অফলাইন তথ্য" দেখাত। একই story দুবার নয় (union), সব slim।
@@ -267,23 +491,31 @@ export async function handleRequest(request, state, env = {}, store = { persist:
     return jsonWithEtag(request, {
       configVersion: state.configVersion,
       generatedAt: toDhakaISO(new Date().toISOString()),
-      sources: state.sources.map((s) => ({ id: s.id, name: s.name, type: s.type, own: !!s.own, enabled: !!s.enabled })),
+      // খবর কতটা টাটকা + seed হলে তার তারিখ (#৪২) — generatedAt শুধু
+      // এই response তৈরির সময়, খবরের বয়স নয়
+      dataAsOf: ingestionTimes(state).lastIngestionAt,
+      seedGeneratedAt: state.seedGeneratedAt || null,
+      // health অবস্থা + storyCountসহ সব source, বন্ধগুলোসহ (#১৮/#২২)
+      sources: state.sources.map((src) => sourceView(state, src, counts)),
       breakingId: breaking ? breaking.id : null,
-      stories: [...union.values()]
-        .sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)))
+      // pin করা ব্রেকিং কিনা — পুরোনো pin-এ অ্যাপ "ব্রেকিং" লেবেল
+      // দেবে কিনা নিজে বিচার করতে পারবে
+      breakingPinned: !!(pinned && breaking && pinned.id === breaking.id),
+      stories: [...union.values()].sort(compareStoriesDesc)
         .map((s) => slimStory(s)),
       clusters: homeClusters.map((c) => ({
         id: c.id, title: c.title, storyIds: c.storyIds, firstAt: c.firstAt, latestAt: c.latestAt,
-        sourceCount: new Set(c.storyIds.map((id) => byId.get(id)?.sourceId)).size,
+        sourceCount: c.sourceCount,
         sources: [...new Set(c.storyIds.map((id) => byId.get(id)?.sourceName).filter(Boolean))],
         autoSummary: ensureClusterSummary(c, byId),
       })),
-      categories: CATEGORIES.map((c) => ({ ...c, count: counts[c.id] || 0 })),
+      categories: CATEGORIES.map((c) => ({ ...c, count: counts.byCategory[c.id] || 0 })),
     });
   }
 
   // সর্বশেষ খবর; filter: source, district (একরূপ বানান — "রাঙামাটি"
-  // পাঠালেও "রাঙ্গামাটি" মিলবে), category। limit সর্বোচ্চ ১০০।
+  // পাঠালেও "রাঙ্গামাটি" মিলবে), category। limit সর্বোচ্চ ১০০,
+  // pagination before=<cursor> (বা offset) — response-এ nextCursor।
   if (method === "GET" && path === "/api/latest") {
     const source = url.searchParams.get("source");
     const districtRaw = url.searchParams.get("district");
@@ -291,15 +523,19 @@ export async function handleRequest(request, state, env = {}, store = { persist:
     const category = url.searchParams.get("category");
     if (category && !CATEGORY_IDS.has(category))
       return json({ error: "unknown-category" }, 404);
+    if (source && !state.sources.some((src) => src.id === source))
+      return json({ error: "unknown-source" }, 404);
     let list = visible().stories;
     if (source) list = list.filter((s) => s.sourceId === source);
     if (district) list = list.filter((s) => s.district === district);
     if (category) list = list.filter((s) => s.category === category);
+    const { page, error } = paginate(list, url, limit);
+    if (error) return json({ error }, 400);
     return jsonWithEtag(request, {
       configVersion: state.configVersion,
-      total: list.length,
+      ...pageFields(page),
       filters: { source: source || null, district, category: category || null },
-      stories: list.slice(0, limit).map((s) => publicStory(s)),
+      stories: page.items.map((s) => publicStory(s)),
     });
   }
 
@@ -307,7 +543,13 @@ export async function handleRequest(request, state, env = {}, store = { persist:
   if (method === "GET" && catMatch) {
     if (!CATEGORY_IDS.has(catMatch[1])) return json({ error: "unknown-category" }, 404);
     const list = visible().stories.filter((s) => s.category === catMatch[1]);
-    return jsonWithEtag(request, { category: CATEGORIES.find((c) => c.id === catMatch[1]), total: list.length, stories: list.slice(0, limit).map((s) => publicStory(s)) });
+    const { page, error } = paginate(list, url, limit);
+    if (error) return json({ error }, 400);
+    return jsonWithEtag(request, {
+      category: { ...CATEGORIES.find((c) => c.id === catMatch[1]), count: list.length },
+      ...pageFields(page),
+      stories: page.items.map((s) => publicStory(s)),
+    });
   }
 
   const storyMatch = path.match(/^\/api\/story\/([\w-]+)$/);
@@ -334,92 +576,143 @@ export async function handleRequest(request, state, env = {}, store = { persist:
   }
 
   if (method === "GET" && path === "/api/sources") {
+    const counts = storyCounts(state);
     return jsonWithEtag(request, {
-      sources: state.sources.map((s) => ({
-        id: s.id, name: s.name, type: s.type, own: !!s.own, enabled: !!s.enabled,
-        health: (state.health || {})[s.id] || null,
-      })),
+      // বন্ধ/মৃত source-ও health.statusসহ থাকে — health কখনো null নয় (#৪২)
+      sources: state.sources.map((src) => sourceView(state, src, counts)),
     });
   }
 
   if (method === "GET" && path === "/api/search") {
-    const q = (url.searchParams.get("q") || "").trim();
+    const q = (url.searchParams.get("q") || "").trim().slice(0, 200);
     if (!q) return json({ error: "q-required" }, 400);
-    const list = visible().stories.filter((s) => s.title.includes(q) || (s.summary || "").includes(q));
-    return jsonWithEtag(request, { q, total: list.length, stories: list.slice(0, limit).map((s) => publicStory(s)) });
+    // বাংলা রূপভেদ fold দুই দিকেই; একাধিক শব্দে সবকটাই মিলতে হবে
+    // (AND); খোঁজা হয় headline/summary/autoSummary/source/জেলায়
+    const terms = foldSearchText(q).split(/\s+/).filter(Boolean);
+    const list = visible().stories.filter((s) => {
+      const haystack = foldSearchText(
+        `${s.title} ${s.summary || ""} ${s.autoSummary ? s.autoSummary.text : ""} ` +
+        `${s.sourceName || ""} ${s.district || ""}`);
+      return terms.every((t) => haystack.includes(t));
+    });
+    const { page, error } = paginate(list, url, limit);
+    if (error) return json({ error }, 400);
+    return jsonWithEtag(request, {
+      q, ...pageFields(page),
+      stories: page.items.map((s) => publicStory(s)),
+    });
   }
 
   // ---------- Admin ---------- (/admin পাতা ওপরে হালকা route-এ)
   if (path.startsWith("/api/admin/")) {
-    if (!env.ADMIN_TOKEN) return json({ error: "admin-token-not-configured" }, 503);
+    if (!env.ADMIN_TOKEN) return adminJson({ error: "admin-token-not-configured" }, 503);
+    // Rate limit (audit #৩৪): IP-ভিত্তিক in-memory — সৎ সীমা ওপরে
+    // createAdminRateLimiter-এর মন্তব্যে। Test-এ আলাদা limiter দেওয়া যায়।
+    const limiter = env.__adminRateLimiter || defaultAdminRateLimiter;
+    const ip = clientIp(request);
+    const gate = limiter.check(ip);
+    if (gate.blocked)
+      return adminJson({ error: "rate-limited", retryAfterSec: gate.retryAfterSec },
+        429, { "retry-after": String(gate.retryAfterSec) });
     const auth = request.headers.get("authorization") || "";
     const presented = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    if (!constantTimeEqual(presented, env.ADMIN_TOKEN))
-      return json({ error: "unauthorized" }, 401);
+    if (!constantTimeEqual(presented, env.ADMIN_TOKEN)) {
+      limiter.recordFailure(ip);
+      return adminJson({ error: "unauthorized" }, 401);
+    }
+    limiter.recordSuccess(ip);
 
     if (method === "GET" && path === "/api/admin/state") {
-      return json({
+      const counts = storyCounts(state);
+      return adminJson({
         configVersion: state.configVersion,
-        categories: CATEGORIES,
+        categories: CATEGORIES.map((c) => ({ ...c, count: counts.byCategory[c.id] || 0 })),
         categoryMappings: state.categoryMappings || {},
         breakingPinId: state.breakingPinId || null,
         aiSummary: !!state.aiSummary,
+        aiBindingPresent: !!(env && env.AI),
         appUpdate: publicAppUpdate(state),
         ...ingestionTimes(state),
+        seedGeneratedAt: state.seedGeneratedAt || null,
         pushQueue: state.pushQueue || [],
-        sources: state.sources.map((s) => ({ ...s, health: (state.health || {})[s.id] || null })),
-        recentStories: [...state.stories]
-          .sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)))
+        // proof-এর মতো অভ্যন্তরীণ নোট বাদ; url admin-এর দরকার
+        sources: state.sources.map((src) => ({
+          ...sourceView(state, src, counts), url: src.url || null,
+        })),
+        // summary regenerate UI-র জন্য cluster তালিকা
+        clusters: [...state.clusters]
+          .sort((a, b) => String(b.latestAt).localeCompare(String(a.latestAt)))
           .slice(0, 30)
-          .map((s) => ({ ...publicStory(s), takenDown: !!s.takenDown })),
+          .map((c) => ({
+            id: c.id, title: c.title, sourceCount: c.sourceCount || c.storyIds.length,
+            storyCount: c.storyIds.length, firstAt: c.firstAt, latestAt: c.latestAt,
+          })),
+        recentStories: [...state.stories].sort(compareStoriesDesc).slice(0, 30)
+          .map((s) => ({
+            id: s.id, title: s.title, sourceId: s.sourceId, sourceName: s.sourceName,
+            publishedAt: s.publishedAt, category: s.category, district: s.district || null,
+            own: !!s.own, takenDown: !!s.takenDown,
+          })),
       });
     }
 
     if (method !== "POST" && method !== "DELETE")
-      return json({ error: "method-not-allowed" }, 405);
+      return adminJson({ error: "method-not-allowed" }, 405);
     let body = {};
     // DELETE-এ body থাকতেও পারে, নাও পারে (raw query param-এও দেওয়া যায়)
     const rawBody = await request.text();
+    if (rawBody.length > 65_536)
+      return adminJson({ error: "body-too-large" }, 413);
     if (rawBody.trim()) {
       try { body = JSON.parse(rawBody); }
-      catch { return json({ error: "bad-json" }, 400); }
+      catch { return adminJson({ error: "bad-json" }, 400); }
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return adminJson({ error: "bad-body" }, 400);
     } else if (method === "POST") {
-      return json({ error: "bad-json" }, 400);
+      return adminJson({ error: "bad-json" }, 400);
     }
 
     const bump = async (change) => {
       state.configVersion += 1;
       await store.persist(state, change);
-      return json({ ok: true, configVersion: state.configVersion, ...change.extra });
+      return adminJson({ ok: true, configVersion: state.configVersion, ...change.extra });
     };
 
     const srcMatch = path.match(/^\/api\/admin\/sources\/([\w-]+)$/);
     if (srcMatch) {
       const src = state.sources.find((s) => s.id === srcMatch[1]);
-      if (!src) return json({ error: "source-not-found" }, 404);
-      if (body.enabled && !src.url) return json({ error: "source-url-todo-cannot-enable" }, 400);
+      if (!src) return adminJson({ error: "source-not-found" }, 404);
+      // enabled স্পষ্ট boolean না হলে বদল নয় — খালি body-তে source
+      // নীরবে বন্ধ হয়ে যেত
+      if (typeof body.enabled !== "boolean")
+        return adminJson({ error: "enabled-boolean-required" }, 400);
+      if (body.enabled && !src.url) return adminJson({ error: "source-url-todo-cannot-enable" }, 400);
       src.enabled = !!body.enabled;
       return bump({ type: "source", sourceId: src.id, enabled: src.enabled, extra: { source: { id: src.id, enabled: src.enabled } } });
     }
 
     if (path === "/api/admin/breaking") {
+      if (body.storyId != null && typeof body.storyId !== "string")
+        return adminJson({ error: "bad-story-id" }, 400);
       // Pin মোছা (audit #৩৪): DELETE, অথবা আগের মতো POST {storyId: null}
       if (method === "DELETE" || !body.storyId) {
         if (!state.breakingPinId)
-          return json({ ok: true, configVersion: state.configVersion, breakingPinId: null });
+          return adminJson({ ok: true, configVersion: state.configVersion, breakingPinId: null });
         state.breakingPinId = null;
         return bump({ type: "breaking", storyId: null, extra: { breakingPinId: null } });
       }
       if (!state.stories.some((s) => s.id === body.storyId))
-        return json({ error: "story-not-found" }, 404);
+        return adminJson({ error: "story-not-found" }, 404);
       state.breakingPinId = body.storyId;
       return bump({ type: "breaking", storyId: state.breakingPinId, extra: { breakingPinId: state.breakingPinId } });
     }
 
     if (path === "/api/admin/takedown") {
       const s = state.stories.find((x) => x.id === body.storyId);
-      if (!s) return json({ error: "story-not-found" }, 404);
-      s.takenDown = body.takenDown !== false;
+      if (!s) return adminJson({ error: "story-not-found" }, 404);
+      if (typeof body.takenDown !== "boolean")
+        return adminJson({ error: "taken-down-boolean-required" }, 400);
+      s.takenDown = body.takenDown;
       return bump({ type: "takedown", storyId: s.id, takenDown: s.takenDown, extra: { storyId: s.id, takenDown: s.takenDown } });
     }
 
@@ -429,32 +722,36 @@ export async function handleRequest(request, state, env = {}, store = { persist:
       // Mapping মোছা (audit #৩৪): DELETE {raw} / ?raw=…, বা POST …/delete
       if (method === "DELETE" || path.endsWith("/delete")) {
         if (!raw || !(state.categoryMappings || {})[raw])
-          return json({ error: "mapping-not-found" }, 404);
+          return adminJson({ error: "mapping-not-found" }, 404);
         const nextMappings = { ...state.categoryMappings };
         delete nextMappings[raw];
         state.categoryMappings = nextMappings;
-        let changed = 0;
+        const changedStoryIds = [];
         for (const s of state.stories) {
           const next = mapCategory((s.rawCategory || "").split(" | "), s.url, s.title, state.categoryMappings, s.sourceId);
-          if (next !== s.category) { s.category = next; changed++; }
+          if (next !== s.category) { s.category = next; changedStoryIds.push(s.id); }
         }
-        return bump({ type: "category-mapping-delete", raw,
-          extra: { categoryMappings: state.categoryMappings, storiesRecategorized: changed } });
+        return bump({ type: "category-mapping-delete", raw, changedStoryIds,
+          extra: { categoryMappings: state.categoryMappings, storiesRecategorized: changedStoryIds.length } });
       }
-      if (!raw || !CATEGORY_IDS.has(body.category)) return json({ error: "bad-mapping" }, 400);
+      if (!raw || raw.length > 200 || !CATEGORY_IDS.has(body.category))
+        return adminJson({ error: "bad-mapping" }, 400);
       state.categoryMappings = { ...(state.categoryMappings || {}), [raw]: body.category };
-      let changed = 0;
+      const changedStoryIds = [];
       for (const s of state.stories) {
         const next = mapCategory((s.rawCategory || "").split(" | "), s.url, s.title, state.categoryMappings, s.sourceId);
-        if (next !== s.category) { s.category = next; changed++; }
+        if (next !== s.category) { s.category = next; changedStoryIds.push(s.id); }
       }
-      return bump({ type: "category-mapping", raw, category: body.category, extra: { categoryMappings: state.categoryMappings, storiesRecategorized: changed } });
+      return bump({ type: "category-mapping", raw, category: body.category, changedStoryIds,
+        extra: { categoryMappings: state.categoryMappings, storiesRecategorized: changedStoryIds.length } });
     }
 
     // Workers AI সামারি toggle (default off)। ON হলেও deploy + AI binding
     // ছাড়া AI চলবে না; quota/ব্যর্থতায় extractive fallback (summary.js)।
     if (path === "/api/admin/ai-summary") {
-      state.aiSummary = !!body.enabled;
+      if (typeof body.enabled !== "boolean")
+        return adminJson({ error: "enabled-boolean-required" }, 400);
+      state.aiSummary = body.enabled;
       return bump({ type: "ai-summary-toggle", enabled: state.aiSummary,
         extra: { aiSummary: state.aiSummary, aiBindingPresent: !!(env && env.AI) } });
     }
@@ -477,29 +774,34 @@ export async function handleRequest(request, state, env = {}, store = { persist:
       };
       if (body.storyId) {
         const s = allById.get(body.storyId);
-        if (!s) return json({ error: "story-not-found" }, 404);
+        if (!s) return adminJson({ error: "story-not-found" }, 404);
         const method = await regenStory(s);
         return bump({ type: "summary-regenerate", storyIds: [s.id], clusterIds: [],
           extra: { storyId: s.id, method, autoSummary: s.autoSummary } });
       }
       if (body.clusterId) {
         const c = state.clusters.find((x) => x.id === body.clusterId);
-        if (!c) return json({ error: "cluster-not-found" }, 404);
+        if (!c) return adminJson({ error: "cluster-not-found" }, 404);
         for (const id of c.storyIds) ensureStorySummary(allById.get(id));
         c.autoSummary = summarizeCluster(c, allById);
         return bump({ type: "summary-regenerate", storyIds: [], clusterIds: [c.id],
           extra: { clusterId: c.id, method: c.autoSummary.method, autoSummary: c.autoSummary } });
       }
       if (body.all) {
+        // এক request-এ সব খবর (৮০০ পর্যন্ত) regenerate Worker CPU
+        // সীমায় আটকাতে পারে — সাম্প্রতিক ৩০০টি; বাকিগুলো পরের
+        // ingestion-এ hash বদলে এমনিতেই নতুন হয়। সংখ্যা সৎভাবে জানানো হয়।
+        const targets = [...state.stories].sort(compareStoriesDesc).slice(0, 300);
         const methods = { extractive: 0, "workers-ai": 0 };
-        for (const s of state.stories) methods[await regenStory(s)]++;
+        for (const s of targets) methods[await regenStory(s)]++;
         for (const c of state.clusters) c.autoSummary = summarizeCluster(c, allById);
         return bump({ type: "summary-regenerate",
-          storyIds: state.stories.map((s) => s.id),
+          storyIds: targets.map((s) => s.id),
           clusterIds: state.clusters.map((c) => c.id),
-          extra: { stories: state.stories.length, clusters: state.clusters.length, methods } });
+          extra: { stories: targets.length, totalStories: state.stories.length,
+            clusters: state.clusters.length, methods } });
       }
-      return json({ error: "storyId-clusterId-or-all-required" }, 400);
+      return adminJson({ error: "storyId-clusterId-or-all-required" }, 400);
     }
 
     // App update manifest প্রকাশ/বদল (partial — দেওয়া field-ই বদলায়):
@@ -508,7 +810,7 @@ export async function handleRequest(request, state, env = {}, store = { persist:
     // update বন্ধ করতে: {apkUrl: null, mandatory: false} একসঙ্গে পাঠাতে হবে।
     if (path === "/api/admin/app-update") {
       const r = normalizeAppUpdate(body, publicAppUpdate(state));
-      if (!r.ok) return json({ error: r.error }, 400);
+      if (!r.ok) return adminJson({ error: r.error }, 400);
       state.appUpdate = r.value;
       return bump({ type: "app-update", appUpdate: state.appUpdate,
         extra: { appUpdate: state.appUpdate } });
@@ -516,7 +818,9 @@ export async function handleRequest(request, state, env = {}, store = { persist:
 
     if (path === "/api/admin/push") {
       const title = String(body.title || "").trim();
-      if (!title) return json({ error: "title-required" }, 400);
+      if (!title) return adminJson({ error: "title-required" }, 400);
+      if (title.length > 200 || String(body.body || "").length > 1000)
+        return adminJson({ error: "push-too-long" }, 400);
       // FCM পরে (Firebase Spark); এখন queue/log — পাঠানো হয়েছে বলে দাবি নয়।
       const push = {
         id: "p_" + Date.now().toString(36),
@@ -524,15 +828,16 @@ export async function handleRequest(request, state, env = {}, store = { persist:
         storyId: body.storyId || null, status: "queued_fcm_pending",
         createdAt: toDhakaISO(new Date().toISOString()),
       };
-      state.pushQueue = [...(state.pushQueue || []), push];
+      // queue সীমিত: শেষ ১০০টি (FCM এলে পুরোনো log অনন্ত জমবে না)
+      state.pushQueue = [...(state.pushQueue || []), push].slice(-100);
       return bump({ type: "push", push, extra: { push } });
     }
 
-    return json({ error: "admin-route-not-found" }, 404);
+    return adminJson({ error: "admin-route-not-found" }, 404);
   }
 
   if (method === "GET" && path === "/") {
-    return jsonWithEtag(request, { name: "KhoborPata API", configVersion: state.configVersion,
+    return jsonWithEtag(request, { name: "KhoborPata API", apiVersion: "1.4.0", configVersion: state.configVersion,
       routes: ["/api/config", "/api/app-update", "/api/home", "/api/latest", "/api/categories/:id", "/api/story/:id",
         "/api/cluster/:id", "/api/sources", "/api/search?q=", "/admin"] });
   }

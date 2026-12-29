@@ -19,8 +19,10 @@ async function loadSeed() {
     const seed = JSON.parse(await readFile(join(here, "..", "seed.json"), "utf8"));
     state.configVersion = seed.configVersion || 1;
     state.lastIngestionAt = seed.generatedAt || null; // seed তৈরির ingestion সময়
+    state.seedGeneratedAt = seed.generatedAt || null; // API-তে তারিখ নির্দেশের জন্য
     state.stories = seed.stories;
     state.clusters = seed.clusters;
+    for (const h of seed.health || []) state.health[h.sourceId] = h;
     for (const s of seed.sources) {
       const mine = state.sources.find((x) => x.id === s.id);
       if (mine) mine.enabled = s.enabled;

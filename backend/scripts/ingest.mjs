@@ -20,17 +20,19 @@ const clusters = buildClusters(stories);
 const seed = {
   generatedAt: toDhakaISO(new Date().toISOString()),
   configVersion: 1,
-  sources: SOURCES.map((s) => ({ id: s.id, name: s.name, type: s.type, enabled: !!s.enabled })),
+  sources: SOURCES.map((s) => ({ id: s.id, name: s.name, type: s.type, own: !!s.own, enabled: !!s.enabled })),
+  health,
   stories: stories.map((s) => ({
     id: s.id, sourceId: s.sourceId, sourceName: s.sourceName, title: s.title,
     summary: s.summary || "", imageUrl: s.imageUrl || null, url: s.url,
     publishedAt: s.publishedAt, category: s.category, district: s.district || null,
     own: !!s.own, bodyText: s.own ? s.bodyText : null,
-    autoSummary: s.autoSummary,
+    rawCategory: s.rawCategory || "", takenDown: false,
+    autoSummary: s.autoSummary, summaryHash: s.summaryHash || null,
   })),
   clusters: clusters.map((c) => ({
     id: c.id, title: c.title, storyIds: c.storyIds, firstAt: c.firstAt, latestAt: c.latestAt,
-    autoSummary: c.autoSummary,
+    sourceCount: c.sourceCount, autoSummary: c.autoSummary,
   })),
 };
 await writeFile(join(here, "..", "seed.json"), JSON.stringify(seed, null, 1) + "\n");

@@ -14,8 +14,31 @@ export async function fetchXml(url, fetchImpl = fetch) {
       redirect: "follow",
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    // বড় XML stream ধরে সীমা পর্যন্তই পড়া হয় (পুরোটা memory-তে নয়);
+    // শেষের অসম্পূর্ণ item parser নিজেই বাদ দেয়। Byte সীমা অক্ষর
+    // সীমার ৩ গুণ (বাংলা UTF-8-তে ৩ byte/অক্ষর)।
+    const maxBytes = LIMITS.maxXmlChars * 3;
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          chunks.push(value.slice(0, value.byteLength - (total - maxBytes)));
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+      }
+      const buf = new Uint8Array(chunks.reduce((a, c) => a + c.byteLength, 0));
+      let off = 0;
+      for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+      return new TextDecoder().decode(buf).slice(0, LIMITS.maxXmlChars);
+    }
     const text = await res.text();
-    // বড় XML কেটে নেওয়া হয় CPU বাঁচাতে; শেষের অসম্পূর্ণ item parser নিজেই বাদ দেয়
     return text.slice(0, LIMITS.maxXmlChars);
   } finally {
     clearTimeout(timer);
@@ -47,9 +70,15 @@ export async function ingestSource(source, { fetchImpl = fetch, overrides = {} }
     const limit = source.own ? LIMITS.ownItems : LIMITS.perSourceItems;
     const stories = dedupe(
       items.slice(0, limit * 2).map((it) => normalizeItem(it, source, overrides))
-        .filter((s) => s.title && s.url)
+        // তারিখহীন বাইরের খবর রাখা হয় না: ক্রম/cluster/মেয়াদ কোনোটাই
+        // ঠিক হয় না, আর বানানো তারিখ বসানোও হয় না। নিজের লেখা থাকে।
+        .filter((s) => s.title && s.url && (s.own || s.publishedAt))
     ).slice(0, limit);
-    health.ok = true;
+    // ০ item মানে source কার্যত মৃত/খালি — ok=true বলা যাবে না
+    // (audit #৪২: আমদানি রপ্তানি ০ খবরেও ok=true দেখাত)। Fetch সফল
+    // হয়েছে বলে lastSuccessAt বসে, কিন্তু ok=false + error=no-items।
+    health.ok = stories.length > 0;
+    health.error = stories.length > 0 ? null : "no-items";
     health.itemCount = stories.length;
     health.lastSuccessAt = health.lastAttemptAt;
     health.latestItemAt = stories.map((s) => s.publishedAt).filter(Boolean).sort().pop() || null;

@@ -11,7 +11,9 @@ import {
 /** যেকোনো feed তারিখ -> "2026-12-29T08:24:51+06:00" (Asia/Dhaka; বাংলাদেশে DST নেই) */
 export function toDhakaISO(raw) {
   if (!raw) return null;
-  let s = String(raw).trim();
+  // বাংলা অঙ্কে তারিখ এলেও parse হবে (২৯ ডিসেম্বর… জাতীয় feed তারিখ)
+  let s = String(raw).trim()
+    .replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
   // timezone ছাড়া তারিখ এলে ঢাকার সময় ধরা হয় (স্থানীয় পত্রিকার feed)
   if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/.test(s)) s = s.replace(" ", "T") + "+06:00";
   const t = Date.parse(s);
@@ -201,9 +203,20 @@ const CATEGORY_TERMS = [
 ];
 
 export function mapCategory(rawCategories, url, title, overrides = {}, sourceId = null) {
-  const rawJoined = (rawCategories || []).join(" | ");
-  for (const [raw, cat] of Object.entries(overrides || {}))
-    if (raw && rawJoined.includes(raw) && CATEGORY_IDS.has(cat)) return cat;
+  const rawList = (rawCategories || []).map((r) => String(r).trim()).filter(Boolean);
+  const rawJoined = rawList.join(" | ");
+  const rawTokens = wordTokens(rawJoined);
+  for (const [raw, cat] of Object.entries(overrides || {})) {
+    if (!raw || !CATEGORY_IDS.has(cat)) continue;
+    // Admin override: কাঁচা বিভাগের সঙ্গে হুবহু (case-insensitive) বা
+    // শব্দ-সীমানায় মিললেই — আগে substring ছিল বলে mapping "sports"
+    // থাকলে "esports" বিভাগও sports হয়ে যেত।
+    const key = raw.trim().toLowerCase();
+    const keyTokens = wordTokens(key);
+    if (rawList.some((r) => r.toLowerCase() === key) ||
+        (keyTokens.length && keyTokens.every((t) => hasTerm(rawTokens, t))))
+      return cat;
+  }
 
   const titleTokens = wordTokens(title);
   if (STRONG_TRADE_TERMS.some((t) => hasTerm(titleTokens, t)))
@@ -304,8 +317,12 @@ function ownSourceCategory(sourceId, category) {
 }
 
 /** parse করা item + source -> story record (seed/API আকার + অভ্যন্তরীণ rawCategory) */
-export function normalizeItem(item, source, overrides = {}) {
-  const publishedAt = toDhakaISO(item.publishedRaw);
+export function normalizeItem(item, source, overrides = {}, { nowMs = Date.now() } = {}) {
+  let publishedAt = toDhakaISO(item.publishedRaw);
+  // ভবিষ্যতের তারিখ (feed-এর ঘড়ি এগিয়ে/ভুল timezone) খবরকে তালিকার
+  // মাথায় আটকে রাখত — ৩০ মিনিটের বেশি এগিয়ে থাকলে এখনকার সময় ধরা হয়
+  if (publishedAt && Date.parse(publishedAt) > nowMs + 30 * 60_000)
+    publishedAt = toDhakaISO(new Date(nowMs).toISOString());
   // caption/credit ("ছবি:", "ডানদিকের ছবি…") summary/body কোনোটাতেই নয় (#৩২)
   const summaryText = stripCaptions(stripHtml(item.summaryRaw || ""));
   const own = !!source.own;
@@ -331,7 +348,9 @@ export function normalizeItem(item, source, overrides = {}) {
     sourceName: source.name,
     title: item.title.replace(/\s+/g, " ").trim(),
     summary,
-    imageUrl: item.imageUrl || null,
+    // http ছবি অ্যাপে cleartext বন্ধ থাকায় নীরবে আসে না; https করে
+    // দিলে বেশিরভাগ প্রকাশকের ছবি আসে (না এলে placeholder-ই থাকবে)
+    imageUrl: item.imageUrl ? item.imageUrl.replace(/^http:\/\//i, "https://") : null,
     url: canonicalUrl(item.url),
     publishedAt,
     category: mapCategory(item.categories, item.url, item.title, overrides, source.id),
@@ -351,13 +370,28 @@ export function normalizeItem(item, source, overrides = {}) {
 }
 
 // \p{M} জরুরি: বাংলা কার/মাত্রা (া ি ু ় ং) combining mark — বাদ গেলে শব্দ ভেঙে যায়
-const normHeadline = (t) => String(t || "").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+// NFC জরুরি: য়/ড়/ঢ় precomposed রূপে এলে (কিছু feed-এ আসে) stemmer-এর
+// য+় রূপের প্রত্যয় মেলে না — জেলা-রক্ষা ও শব্দ-মিল দুটোই ভাঙত
+const normHeadline = (t) => String(t || "").normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+
+/**
+ * খবরের ক্রম: নতুন আগে, তারিখহীন সবার শেষে, সমান সময়ে id অনুযায়ী
+ * (pagination cursor স্থির রাখতে)। আগে String(null)="null" তারিখের
+ * string-এর চেয়ে বড় বলে তারিখহীন খবর তালিকার মাথায় উঠে যেত।
+ */
+export function compareStoriesDesc(a, b) {
+  const ta = a.publishedAt ? Date.parse(a.publishedAt) : NaN;
+  const tb = b.publishedAt ? Date.parse(b.publishedAt) : NaN;
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+  if (Number.isFinite(ta) !== Number.isFinite(tb)) return Number.isFinite(ta) ? -1 : 1;
+  return String(a.id).localeCompare(String(b.id));
+}
 
 /** Duplicate বাদ: একই URL, অথবা একই source-এ একই headline।
  *  ভিন্ন পত্রিকায় একই headline duplicate নয় — সেটা cluster-এর উপাদান, থাকে। */
 export function dedupe(stories) {
   const seenUrl = new Set(), seenHeadline = new Set(), out = [];
-  const sorted = [...stories].sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
+  const sorted = [...stories].sort(compareStoriesDesc);
   for (const s of sorted) {
     const u = canonicalUrl(s.url), h = s.sourceId + "|" + normHeadline(s.title);
     if (seenUrl.has(u) || (h && seenHeadline.has(h))) continue;
@@ -464,102 +498,146 @@ export function tokenSimilarity(a, b, weights = null) {
 
 /**
  * একই ঘটনার cluster — কোনো source-সংখ্যার সীমা নেই: যত পত্রিকা একই
- * ঘটনা দিয়েছে সবাই এক cluster-এ (union-find শৃঙ্খলে জোড়া লাগে)।
- * মিলের নিয়ম (ভিন্ন source, সময়ের জানালার মধ্যে):
+ * ঘটনা দিয়েছে সবাই এক cluster-এ আসতে পারে।
+ *
+ * পদ্ধতি (audit #৩৩): আগের union-find শৃঙ্খলে (A~B, B~C) A ও C আলাদা
+ * ঘটনা হলেও এক cluster হয়ে যেত। এখন centroid-ভিত্তিক greedy মিল:
+ * খবর পুরোনো থেকে নতুন ক্রমে আসে; প্রতিটি খবর বিদ্যমান cluster-গুলোর
+ * centroid-এর (সদস্যদের headline শব্দের গড় উপস্থিতি) সঙ্গে মিলিয়ে
+ * সবচেয়ে ভালো মিলের cluster-এ ঢোকে, নইলে নতুন cluster শুরু করে।
+ * শুধু একজন সদস্যের সঙ্গে মিললেই হবে না — cluster-এর মূল শব্দের
+ * (অন্তত এক-তৃতীয়াংশ সদস্যের headline-এ থাকা শব্দ) সঙ্গে মিলতে হবে
+ * এবং score-এ প্রতিটি শব্দের ওজন সদস্যদের মধ্যে তার উপস্থিতির হার
+ * অনুযায়ী, তাই শৃঙ্খল ধরে আলাদা ঘটনা ঢুকতে পারে না।
+ *
+ * স্থির id: cluster id = সবচেয়ে পুরোনো (প্রথম) সদস্য story-র id-র
+ * hash। পরে সদস্য যোগ/বাদ হলেও id একই থাকে (আগে সদস্য তালিকার hash
+ * ছিল — সদস্য বদলালেই id বদলে খোলা তুলনা পাতা/লিংক ভেঙে যেত)।
+ * সীমা: সবচেয়ে পুরোনো সদস্যটাই যদি মুছে যায়/takedown হয়, পরের
+ * rebuild-এ id পরের পুরোনো সদস্য অনুযায়ী বদলাবে — স্থায়ী registry
+ * ছাড়া এড়ানো যায় না।
+ *
+ * মিলের নিয়ম (centroid-এর মূল শব্দের সঙ্গে):
  *   - মূল: অন্তত ৩ শব্দ মিল + অন্তত ২টি ঘটনা-নির্দিষ্ট শব্দ + score >= 0.38
  *   - লম্বা headline: অন্তত ৪ শব্দ মিল + অন্তত ১টি নির্দিষ্ট + score >= 0.32
  *   - ছোট headline: ২ শব্দ মিল, দুটোই নির্দিষ্ট + score >= 0.6
  *     (যেমন দুই পত্রিকার হুবহু "নামাজের সময়সূচি")
+ * score = centroid containment: খবরের প্রতিটি শব্দ cluster-এর কত
+ * অংশ সদস্যের headline-এ আছে তার গড় (IDF ওজন নয় — বড় ঘটনায়
+ * ঘটনার শব্দই ঘন হয়ে IDF-তে নিজের মূল্য কমিয়ে ফেলত)।
  * নির্দিষ্ট = সাধারণ খবরের শব্দ নয় (GENERIC_TOKENS) এবং corpus-এ
- * অতিরিক্ত ঘন নয়। আগের df-সীমা (সর্বোচ্চ ৪/৩%) বড় ঘটনায় উল্টো কাজ
- * করত: ১১ পত্রিকা দিলে ঘটনার শব্দের df=১১ হয়ে "নির্দিষ্ট নয়" ধরা
- * হতো, ফলে তৃতীয় পত্রিকাই ঢুকতে পারত না।
- * জেলা-রক্ষা: দুই headline-এ আলাদা আলাদা জেলা থাকলে দুর্বল মিলে
- * জোড়া নয় (ঢাকার দুর্ঘটনা বনাম চট্টগ্রামের দুর্ঘটনা)।
+ * অতিরিক্ত ঘন নয়।
+ * সময়: খবর cluster-এর প্রথম সদস্যের windowHours-এর মধ্যে হতে হবে —
+ * প্রতিদিনের একই শিরোনাম (নামাজের সময়সূচি) শৃঙ্খলে অনন্তকাল এক
+ * cluster হয়ে থাকে না, ৪৮ ঘণ্টা পর নতুন cluster।
+ * জেলা-রক্ষা: খবরে ও cluster-এ আলাদা আলাদা জেলা থাকলে দুর্বল মিলে
+ * ঢোকা নয় (ঢাকার দুর্ঘটনা বনাম চট্টগ্রামের দুর্ঘটনা)।
  * তারিখের শব্দ headlineTokens-এই বাদ, তাই শুধু তারিখ/সাধারণ শব্দের
  * মিলে আলাদা ঘটনা (নামাজের সময়সূচি বনাম খেলার সময়সূচি) এক হয় না।
  */
 export function buildClusters(stories, windowHours = LIMITS.clusterWindowHours) {
   const list = stories
-    .filter((s) => s.publishedAt)
+    .filter((s) => s.publishedAt && Number.isFinite(Date.parse(s.publishedAt)))
     .map((s) => ({
       s,
       tokens: headlineTokens(s.title),
       t: Date.parse(s.publishedAt),
     }))
-    .sort((a, b) => b.t - a.t);
+    // পুরোনো আগে: প্রথম সদস্যই cluster-এর anchor (স্থির id ও শিরোনাম);
+    // সমান সময়ে id ক্রম — ফলাফল deterministic
+    .sort((a, b) => a.t - b.t || String(a.s.id).localeCompare(String(b.s.id)));
   for (const e of list)
     e.districts = new Set([...e.tokens].filter((w) => DISTRICT_TOKENS.has(w)));
   // IDF: যত বেশি headline-এ শব্দটা আছে, ঘটনা চেনাতে তার মূল্য তত কম
   const df = new Map();
   for (const e of list) for (const w of e.tokens) df.set(w, (df.get(w) || 0) + 1);
-  const weights = new Map(
-    [...df].map(([w, n]) => [w, Math.log(1 + list.length / n)])
-  );
   const distinctiveMaxDf = Math.max(12, Math.ceil(list.length * 0.06));
   const isDistinctive = (w) =>
     !GENERIC_TOKENS.has(w) && (df.get(w) || 0) <= distinctiveMaxDf;
-  const parent = list.map((_, i) => i);
-  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-  const union = (i, j) => { parent[find(i)] = find(j); };
-
-  // Candidate জোড়া inverted index দিয়ে: অন্তত ২ token মিললেই কেবল
-  // যাচাই — ৮০০ story-তেও সব জোড়া (৩ লাখ) ঘাঁটতে হয় না, Worker CPU বাঁচে।
-  // অতিরিক্ত ঘন token (df > ৬০) candidate তৈরিতে নয়; মিলের হিসেবে থাকে।
-  const byToken = new Map();
-  list.forEach((e, i) => {
-    for (const w of e.tokens) {
-      if ((df.get(w) || 0) > 60) continue;
-      if (!byToken.has(w)) byToken.set(w, []);
-      byToken.get(w).push(i);
-    }
-  });
-  const pairShared = new Map(); // "i,j" -> মিলের token সংখ্যা (candidate ছাঁকনি)
-  for (const idxs of byToken.values())
-    for (let a = 0; a < idxs.length; a++)
-      for (let b = a + 1; b < idxs.length; b++) {
-        const key = idxs[a] * list.length + idxs[b];
-        pairShared.set(key, (pairShared.get(key) || 0) + 1);
-      }
-
   const windowMs = windowHours * 3600_000;
-  for (const [key, sharedCount] of pairShared) {
-    if (sharedCount < 2) continue;
-    const i = Math.floor(key / list.length), j = key % list.length;
-    if (Math.abs(list[i].t - list[j].t) > windowMs) continue;
-    if (list[i].s.sourceId === list[j].s.sourceId) continue;
-    const { score, shared } = tokenSimilarity(list[i].tokens, list[j].tokens, weights);
-    const distinctive = shared.filter(isDistinctive).length;
-    const minTokens = Math.min(list[i].tokens.size, list[j].tokens.size);
-    const matches =
-      (shared.length >= 3 && distinctive >= 2 && score >= 0.38) ||
-      (shared.length >= 4 && distinctive >= 1 && score >= 0.32) ||
-      (shared.length >= 2 && distinctive >= 2 && score >= 0.6 && minTokens <= 5);
-    if (!matches) continue;
-    // জেলা-রক্ষা: দুই পক্ষেই জেলা আছে কিন্তু একটাও মেলে না —
-    // শক্ত মিল (৫+ শব্দ, score >= 0.5) ছাড়া আলাদা ঘটনা ধরা হয়।
-    const di = list[i].districts, dj = list[j].districts;
-    if (di.size && dj.size && ![...di].some((d) => dj.has(d)) &&
-        !(shared.length >= 5 && score >= 0.5)) continue;
-    union(i, j);
+
+  // cluster অবস্থা: সদস্য, শব্দ->কয় সদস্যের headline-এ আছে, জেলার সেট
+  const clusters = []; // {members:[entry], tokenCounts:Map, districts:Set, firstT}
+  // Candidate ছাঁকনি: শব্দ -> cluster index-এর সেট (অতিরিক্ত ঘন শব্দ বাদ)
+  const byToken = new Map();
+  const indexCluster = (idx, tokens) => {
+    for (const w of tokens) {
+      if ((df.get(w) || 0) > 60) continue;
+      if (!byToken.has(w)) byToken.set(w, new Set());
+      byToken.get(w).add(idx);
+    }
+  };
+
+  for (const entry of list) {
+    if (!entry.tokens.size) continue;
+    const candidateIdx = new Set();
+    for (const w of entry.tokens)
+      for (const idx of byToken.get(w) || []) candidateIdx.add(idx);
+
+    let best = null; // {idx, score}
+    for (const idx of candidateIdx) {
+      const c = clusters[idx];
+      if (entry.t - c.firstT > windowMs) continue;
+      const n = c.members.length;
+      // মূল শব্দ: অন্তত এক-তৃতীয়াংশ সদস্যের headline-এ আছে
+      // (১-২ সদস্যের cluster-এ যেকোনো সদস্যের শব্দই মূল)
+      const coreShared = [...entry.tokens].filter(
+        (w) => (c.tokenCounts.get(w) || 0) * 3 >= n);
+      if (coreShared.length < 2) continue;
+      // centroid score: প্রতিটি শব্দ সদস্যদের কত অংশের headline-এ
+      // আছে তার গড় — একজন সদস্যের বিশেষ শব্দ পুরো ওজন পায় না
+      let covered = 0;
+      for (const w of entry.tokens)
+        covered += (c.tokenCounts.get(w) || 0) / n;
+      const score = covered / entry.tokens.size;
+      const distinctive = coreShared.filter(isDistinctive).length;
+      const matches =
+        (coreShared.length >= 3 && distinctive >= 2 && score >= 0.38) ||
+        (coreShared.length >= 4 && distinctive >= 1 && score >= 0.32) ||
+        (coreShared.length >= 2 && distinctive >= 2 && score >= 0.6 &&
+          entry.tokens.size <= 5);
+      if (!matches) continue;
+      // জেলা-রক্ষা: দুই পক্ষেই জেলা আছে কিন্তু একটাও মেলে না —
+      // খুব শক্ত মিল (৬+ মূল শব্দ, score >= 0.6) ছাড়া আলাদা ঘটনা।
+      // (seed যাচাইয়ে চুয়াডাঙ্গা/কুমিল্লা/সিরাজগঞ্জের আলাদা কার্যালয়-
+      // আগুনের খবর ছাঁচের শব্দ মিলে এক cluster হয়ে যাচ্ছিল।)
+      if (entry.districts.size && c.districts.size &&
+          ![...entry.districts].some((d) => c.districts.has(d)) &&
+          !(coreShared.length >= 6 && score >= 0.6)) continue;
+      if (!best || score > best.score ||
+          (score === best.score && c.firstT < clusters[best.idx].firstT))
+        best = { idx, score };
+    }
+
+    if (best) {
+      const c = clusters[best.idx];
+      c.members.push(entry);
+      for (const w of entry.tokens)
+        c.tokenCounts.set(w, (c.tokenCounts.get(w) || 0) + 1);
+      for (const d of entry.districts) c.districts.add(d);
+      indexCluster(best.idx, entry.tokens);
+    } else {
+      const idx = clusters.length;
+      clusters.push({
+        members: [entry],
+        tokenCounts: new Map([...entry.tokens].map((w) => [w, 1])),
+        districts: new Set(entry.districts),
+        firstT: entry.t,
+      });
+      indexCluster(idx, entry.tokens);
+    }
   }
 
-  const groups = new Map();
-  list.forEach((entry, i) => {
-    const root = find(i);
-    if (!groups.has(root)) groups.set(root, []);
-    groups.get(root).push(entry);
-  });
-
   const byId = new Map(stories.map((s) => [s.id, s]));
-  const clusters = [];
-  for (const group of groups.values()) {
-    const sourceIds = new Set(group.map((g) => g.s.sourceId));
-    if (group.length < 2 || sourceIds.size < 2) continue;
-    const byTime = [...group].sort((a, b) => a.t - b.t);
+  const out = [];
+  for (const c of clusters) {
+    const sourceIds = new Set(c.members.map((g) => g.s.sourceId));
+    if (c.members.length < 2 || sourceIds.size < 2) continue;
+    const byTime = c.members; // পুরোনো থেকে নতুন ক্রমেই ঢুকেছে
     const storyIds = byTime.map((g) => g.s.id);
     const cluster = {
-      id: "c_" + hashId(storyIds.slice().sort().join(",")),
+      // স্থির id: প্রথম/সবচেয়ে পুরোনো সদস্য-ভিত্তিক (সদস্য বদলালেও এক)
+      id: "c_" + hashId(byTime[0].s.id),
       title: byTime[0].s.title, // সবার আগে যে পত্রিকা দিয়েছে তার headline
       storyIds,
       firstAt: byTime[0].s.publishedAt,
@@ -569,9 +647,9 @@ export function buildClusters(stories, windowHours = LIMITS.clusterWindowHours) 
     // যৌথ সামারি: সব পত্রিকার summary মিলিয়ে মিলের পয়েন্ট (summary.js)
     for (const id of storyIds) ensureStorySummary(byId.get(id));
     cluster.autoSummary = summarizeCluster(cluster, byId);
-    clusters.push(cluster);
+    out.push(cluster);
   }
-  return clusters.sort((a, b) => String(b.latestAt).localeCompare(String(a.latestAt)));
+  return out.sort((a, b) => String(b.latestAt).localeCompare(String(a.latestAt)));
 }
 
 /** তুলনা পাতার কাঁচা মিল-পার্থক্য তথ্য (ব্যাখ্যা অ্যাপ/admin করবে, এখানে শুধু তথ্য) */
@@ -579,9 +657,16 @@ export function clusterComparison(cluster, storiesById) {
   const stories = cluster.storyIds.map((id) => storiesById.get(id)).filter(Boolean)
     .sort((a, b) => String(a.publishedAt).localeCompare(String(b.publishedAt)));
   const tokenSets = stories.map((s) => headlineTokens(s.title));
-  const commonWords = tokenSets.length
-    ? [...tokenSets[0]].filter((w) => tokenSets.every((set) => set.has(w)))
-    : [];
+  // মিলের শব্দ: অন্তত অর্ধেক পত্রিকার headline-এ থাকা stem-রূপ শব্দ
+  // (ছাড়াবে/ছাড়াতে একই stem বলে পার্থক্য নয়, audit #৩৩)। আগে সবার
+  // headline-এ থাকা শব্দই মিল ছিল — অনেক পত্রিকা হলে প্রায়ই খালি।
+  const wordCounts = new Map();
+  for (const set of tokenSets)
+    for (const w of set) wordCounts.set(w, (wordCounts.get(w) || 0) + 1);
+  const commonWords = [...wordCounts]
+    .filter(([, n]) => n * 2 >= tokenSets.length)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([w]) => w);
   const firstT = stories.length ? Date.parse(stories[0].publishedAt) : 0;
   return {
     id: cluster.id,
@@ -602,7 +687,10 @@ export function clusterComparison(cluster, storiesById) {
       url: s.url,
       publishedAt: s.publishedAt,
       minutesAfterFirst: Math.round((Date.parse(s.publishedAt) - firstT) / 60000),
-      uniqueWords: [...tokenSets[i]].filter((w) => !commonWords.includes(w)),
+      // পার্থক্যের শব্দ: মিলের বাইরে, সাধারণ খবরের শব্দ (নিহত/বন্ধ…) বাদ —
+      // ওগুলো ঘটনার পার্থক্য নয়, শব্দের ভিড় মাত্র
+      uniqueWords: [...tokenSets[i]].filter(
+        (w) => !commonWords.includes(w) && !GENERIC_TOKENS.has(w)),
       hasSummary: !!s.summary,
       hasImage: !!s.imageUrl,
     })),

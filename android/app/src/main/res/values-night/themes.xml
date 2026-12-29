@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  System dark mode: Theme.kt dark token (background #0E141C, surface
+  #141C26)। splash/window আর হালকা ঝলক দেবে না (audit ১৪/৪১)।
+-->
+<resources>
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0E141C</item>
+        <item name="android:statusBarColor">#141C26</item>
+        <item name="android:navigationBarColor">#141C26</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+</resources>

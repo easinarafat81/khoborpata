@@ -1,9 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Window/splash রঙ Theme.kt-র token-এর সঙ্গে মিলিয়ে (light: background
+  #F7F9FC, surface #FFFFFF)। ফোন dark mode-এ থাকলে values-night-এর
+  সংস্করণ আসে — আগে dark-এও হালকা splash ঝলক দিত (audit ১৪/৪১)।
+  অ্যাপের ভিতরের থিম (light/dark/sepia/system) MainActivity বসায়।
+-->
 <resources>
     <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#F7F9FC</item>
         <item name="android:statusBarColor">#FFFFFF</item>
         <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
         <item name="android:fontFamily">sans-serif</item>
     </style>
 </resources>

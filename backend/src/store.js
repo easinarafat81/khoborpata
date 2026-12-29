@@ -13,6 +13,7 @@ export function emptyState() {
     // App update manifest — default-এ apkUrl null = update নেই (config.js)
     appUpdate: { ...DEFAULT_APP_UPDATE },
     lastIngestionAt: null, // স্পষ্ট মান থাকলে; নইলে health থেকে হিসাব (app.js)
+    seedGeneratedAt: null, // seed data হলে তার তৈরির সময় (dev server বসায়)
     pushQueue: [],
     health: {},
   };
@@ -55,7 +56,13 @@ export async function loadStateFromD1(db) {
   for (const row of meta.results || []) {
     if (row.key === "config_version") state.configVersion = parseInt(row.value, 10) || 1;
     if (row.key === "breaking_pin_id") state.breakingPinId = row.value || null;
-    if (row.key === "category_mappings") { try { state.categoryMappings = JSON.parse(row.value); } catch { /* ignore */ } }
+    if (row.key === "category_mappings") {
+      try {
+        const parsed = JSON.parse(row.value);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+          state.categoryMappings = parsed;
+      } catch { /* ভাঙা মান — খালি mapping-ই থাকে */ }
+    }
     if (row.key === "ai_summary") state.aiSummary = row.value === "1";
     if (row.key === "app_update") {
       try {
@@ -76,11 +83,18 @@ export async function loadStateFromD1(db) {
     return { ...s, enabled: !!r.enabled };
   });
   state.stories = (storyRows.results || []).map(storyFromRow);
-  state.clusters = (clusterRows.results || []).map((r) => ({
-    id: r.id, title: r.title, storyIds: JSON.parse(r.story_ids || "[]"),
-    firstAt: r.first_at, latestAt: r.latest_at, sourceCount: r.source_count,
-    autoSummary: parseSummary(r.auto_summary),
-  }));
+  state.clusters = (clusterRows.results || []).map((r) => {
+    let storyIds = [];
+    try {
+      const parsed = JSON.parse(r.story_ids || "[]");
+      if (Array.isArray(parsed)) storyIds = parsed.filter((id) => typeof id === "string");
+    } catch { /* ভাঙা সারি — cluster খালি ধরা হয়, পুরো API ভাঙে না */ }
+    return {
+      id: r.id, title: r.title, storyIds,
+      firstAt: r.first_at, latestAt: r.latest_at, sourceCount: r.source_count,
+      autoSummary: parseSummary(r.auto_summary),
+    };
+  }).filter((c) => c.storyIds.length >= 2);
   state.pushQueue = (pushRows.results || []).map((r) => ({
     id: r.id, title: r.title, body: r.body, target: r.target,
     storyId: r.story_id, status: r.status, createdAt: r.created_at,
@@ -105,8 +119,13 @@ export function d1Store(db) {
       if (change.type === "category-mapping" || change.type === "category-mapping-delete") {
         stmts.push(db.prepare("INSERT INTO meta(key,value) VALUES('category_mappings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
           .bind(JSON.stringify(state.categoryMappings)));
-        for (const s of state.stories)
-          stmts.push(db.prepare("UPDATE stories SET category=? WHERE id=?").bind(s.category, s.id));
+        // শুধু যেসব খবরের বিভাগ সত্যিই বদলেছে (আগে সব ৮০০ খবরে UPDATE)
+        const changedIds = change.changedStoryIds ||
+          state.stories.map((s) => s.id);
+        for (const id of changedIds) {
+          const s = state.stories.find((x) => x.id === id);
+          if (s) stmts.push(db.prepare("UPDATE stories SET category=? WHERE id=?").bind(s.category, s.id));
+        }
       }
       if (change.type === "ai-summary-toggle")
         stmts.push(db.prepare("INSERT INTO meta(key,value) VALUES('ai_summary',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
@@ -131,7 +150,11 @@ export function d1Store(db) {
         stmts.push(db.prepare("INSERT INTO push_queue(id,title,body,target,story_id,status,created_at) VALUES(?,?,?,?,?,?,?)")
           .bind(p.id, p.title, p.body, p.target, p.storyId, p.status, p.createdAt));
       }
-      await db.batch(stmts);
+      // D1 batch সীমা এড়াতে খণ্ডে খণ্ডে (summary-all-এ শত শত UPDATE);
+      // খণ্ডের মাঝে ব্যর্থ হলে আংশিক প্রয়োগ হতে পারে — config_version
+      // প্রথম খণ্ডেই থাকে বলে অ্যাপ sync-এ নতুন অবস্থা টেনে নেবে
+      for (let i = 0; i < stmts.length; i += 50)
+        await db.batch(stmts.slice(i, i + 50));
     },
   };
 }
@@ -147,6 +170,7 @@ export async function saveIngestionToD1(db, stories, healthList, clusters) {
        ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
          image_url=excluded.image_url, published_at=excluded.published_at, category=excluded.category,
          district=excluded.district, body_text=excluded.body_text,
+         source_name=excluded.source_name, raw_category=excluded.raw_category,
          auto_summary=excluded.auto_summary, summary_hash=excluded.summary_hash`
     ).bind(s.id, s.sourceId, s.sourceName, s.title, s.summary, s.imageUrl, s.url,
       s.publishedAt, s.category, s.district, s.own ? 1 : 0, s.own ? s.bodyText : null, s.rawCategory || "",
@@ -169,7 +193,15 @@ export async function saveIngestionToD1(db, stories, healthList, clusters) {
         .bind(c.id, c.title, JSON.stringify(c.storyIds), c.firstAt, c.latestAt, c.sourceCount || c.storyIds.length,
           c.autoSummary ? JSON.stringify(c.autoSummary) : null));
   }
-  // পুরোনো বাইরের খবর পরিষ্কার (নিজের লেখা থাকে)
-  stmts.push(db.prepare("DELETE FROM stories WHERE own=0 AND published_at < datetime('now','-7 days')"));
-  if (stmts.length) await db.batch(stmts);
+  // পুরোনো বাইরের খবর পরিষ্কার (নিজের লেখা থাকে)। datetime(published_at)
+  // offsetসহ ISO-কে UTC-তে বদলে তুলনা করে — আগে string তুলনায়
+  // "2026-12-29T…+06:00" বনাম "2026-12-22 08:00:00" সীমানায় ভুল হতো
+  // (audit #৪২)। তারিখহীন বাইরের খবরও মোছে (ingestion-এ এখন ঢোকেই না)।
+  stmts.push(db.prepare(
+    "DELETE FROM stories WHERE own=0 AND (published_at IS NULL OR datetime(published_at) < datetime('now','-7 days'))"));
+  // push queue শেষ ১০০টি
+  stmts.push(db.prepare(
+    "DELETE FROM push_queue WHERE id NOT IN (SELECT id FROM push_queue ORDER BY created_at DESC LIMIT 100)"));
+  for (let i = 0; i < stmts.length; i += 50)
+    await db.batch(stmts.slice(i, i + 50));
 }

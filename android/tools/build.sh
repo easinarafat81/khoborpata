@@ -16,8 +16,8 @@ KOTLIN_DIR="$TOOLS/kotlin"
 BUILD="$PROJ/app/build/manual"
 OUT_APK="$PROJ/app/build/outputs/apk/debug/app-debug.apk"
 SRC="$PROJ/app/src/main/java/com/khoborpata/app"
-VERSION_CODE=5
-VERSION_NAME="1.3.0"
+VERSION_CODE=6
+VERSION_NAME="1.4.0"
 
 rm -rf "$BUILD"; mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/res" "$BUILD/gen" "$BUILD/aar" "$(dirname "$OUT_APK")"
 

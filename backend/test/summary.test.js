@@ -248,7 +248,9 @@ test("সামারি: description-এর সব তথ্য ব্যবহ
     text: five.split("। ").slice(0, 4).join("। ") + "।" });
   assert.equal(splitSentences(r4.text).length, 2);
   assert.equal(r4.bullets.length, 2);
-  assert.equal(r4.limited, true); // তথ্য কম — লেবেল থাকে, তবু সব বাক্য ব্যবহৃত
+  // audit #৪২: ৪ বাক্যের পূর্ণাঙ্গ সামারিতে limited chip নয় (আগে ৫-এর
+  // কম হলেই chip আসত বলে প্রায় সব কার্ডেই থাকত); সব বাক্য ব্যবহৃত
+  assert.equal(r4.limited, false);
 
   // description-এর শেষ বাক্য "…" দিয়ে কাটা কিন্তু সম্পূর্ণ বাক্য —
   // আগের নিয়মে বাদ পড়ে সামারি এক বাক্যে নেমে আসত

@@ -1,5 +1,5 @@
-// Cloudflare Worker entry — deploy করা হয়নি; শুধু code। নির্দেশ README-তে।
-// Bindings: DB (D1), CONFIG_KV (KV, config cache-এর জায়গা), secret ADMIN_TOKEN।
+// Cloudflare Worker entry — live deploy (নতুন deploy README অনুযায়ী, অনুমতিতে)।
+// Bindings: DB (D1), AI (Workers AI, ঐচ্ছিক), secret ADMIN_TOKEN।
 import { LIMITS, SOURCES } from "./config.js";
 import { handleRequest, isLightRequest } from "./app.js";
 import { currentShard, ingestSources, shardSources } from "./ingest.js";
@@ -57,9 +57,13 @@ export default {
       // D1-র সব খবর, id দিয়ে dedupe (নতুনটাই থাকে), সময় অনুযায়ী
       // সাজিয়ে সর্বোচ্চ clusterMaxStories — কোনো source-সীমা নেই।
       const cutoff = Date.now() - LIMITS.clusterWindowHours * 3600_000;
+      const enabledIds = new Set(enabled.map((x) => x.id));
       const seen = new Set(), merged = [];
       for (const s of [...stories, ...state.stories]) {
         if (!s.publishedAt || Date.parse(s.publishedAt) < cutoff) continue;
+        // takedown/বন্ধ source-এর খবর cluster-এ নয় — নইলে তার headline
+        // cluster শিরোনাম/সামারিতে থেকে যেত
+        if (s.takenDown || !enabledIds.has(s.sourceId)) continue;
         if (seen.has(s.id)) continue;
         seen.add(s.id); merged.push(s);
       }

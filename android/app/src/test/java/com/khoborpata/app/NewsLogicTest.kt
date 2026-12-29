@@ -136,6 +136,118 @@ class UpdateAndRefreshTest {
         assertEquals(idx, sourceAccentIndex("prothomalo", 6)) // স্থির
     }
 
+    @Test fun parseCategoryCountsAndSourceHealth() {
+        // v1.4.0: home categories[].count (বাংলা key) + sources health;
+        // পুরোনো JSON-এ health না থাকলে healthOk=null, itemCount=-1 (অজানা)
+        val feed = FeedParser.parse(
+            """{"generatedAt":"2026-12-29T10:00:00+06:00","configVersion":3,
+              "sources":[
+                {"id":"a","name":"ক","type":"rss","own":false,"enabled":true,
+                 "health":{"ok":false,"itemCount":0,"error":"HTTP 403","lastSuccessAt":"2026-12-29T08:00:00+06:00"}},
+                {"id":"own1","name":"নিজের","type":"own","enabled":true},
+                {"id":"old","name":"পুরোনো","type":"rss","enabled":true}],
+              "stories":[],
+              "categories":[{"id":"national","name":"জাতীয়","count":146},
+                            {"id":"trade-customs","name":"আমদানি-রপ্তানি ও কাস্টমস","count":7},
+                            {"id":"sports","name":"খেলা","count":0}],
+              "clusters":[]}""")
+        assertEquals(146, feed.categoryCounts["জাতীয়"])
+        assertEquals(7, feed.categoryCounts["আমদানি-রপ্তানি ও কাস্টমস"])
+        assertEquals(0, feed.categoryCounts["খেলা"])
+        val dead = feed.sources.first { it.id == "a" }
+        assertEquals(false, dead.healthOk)
+        assertEquals(0, dead.itemCount)
+        assertEquals("2026-12-29T08:00:00+06:00", dead.lastSuccessAt)
+        assertFalse(dead.own)
+        assertTrue(feed.sources.first { it.id == "own1" }.own)
+        val old = feed.sources.first { it.id == "old" }
+        assertNull(old.healthOk)
+        assertEquals(-1, old.itemCount)
+        assertEquals("", old.lastSuccessAt)
+        // categories না থাকলে খালি map (seed/পুরোনো API)
+        assertTrue(FeedParser.parse("""{"stories":[]}""").categoryCounts.isEmpty())
+    }
+
+    @Test fun parseStoryWrapperAndBrokenElements() {
+        // /api/story/:id-এর {story:{...}} wrapper খুলতে হবে (own body আসবে);
+        // ভাঙা element-এ পুরো feed ফেলা নয়, id-ছাড়া খবর বাদ
+        val feed = FeedParser.parse(
+            """{"story":{"id":"s1","sourceId":"own1","sourceName":"নিজের","title":"লেখা",
+              "summary":"","imageUrl":"","url":"","publishedAt":"2026-12-29T09:00:00+06:00",
+              "category":"national","district":"","own":true,"bodyText":"পুরো লেখা"},
+              "clusterId":"c1","sameEvent":[]}""")
+        assertEquals(1, feed.stories.size)
+        assertEquals("পুরো লেখা", feed.stories[0].bodyText)
+        val mixed = FeedParser.parse(
+            """{"sources":[42,{"id":"a","name":"ক","type":"rss","enabled":true}],
+              "stories":["ভাঙা",{"id":"","title":"id নেই"},
+                {"id":"2","sourceId":"a","sourceName":"ক","title":"ঠিক","summary":"",
+                 "imageUrl":"","url":"","publishedAt":"","category":"","district":"",
+                 "own":false,"bodyText":""}],
+              "clusters":[null]}""")
+        assertEquals(1, mixed.sources.size)
+        assertEquals(listOf("2"), mixed.stories.map { it.id })
+        assertEquals(0, mixed.clusters.size)
+    }
+
+    @Test fun formatAndRelativeTimeSafety() {
+        val now = parseTime("2026-12-29T14:00:00+06:00")
+        assertEquals("সময় জানা নেই", formatTime("ভুল-তারিখ", now))
+        assertEquals("সময় জানা নেই", formatTime("", now))
+        assertEquals("সময় জানা নেই", relativeTime("not-a-date", now))
+        // ভবিষ্যতের তারিখ: আপেক্ষিকে "এইমাত্র", পূর্ণ তারিখে এখনকার সময়ে আটকানো
+        assertEquals("এইমাত্র", relativeTime("2027-01-01T00:00:00+06:00", now))
+        assertEquals(formatTime("2026-12-29T14:00:00+06:00", now),
+            formatTime("2027-01-01T00:00:00+06:00", now))
+        assertEquals("৫ মিনিট আগে", relativeTime("2026-12-29T13:55:00+06:00", now))
+        assertEquals("২ ঘণ্টা আগে", relativeTime("2026-12-29T12:00:00+06:00", now))
+        assertEquals("৩ দিন আগে", relativeTime("2026-12-26T14:00:00+06:00", now))
+        assertTrue(formatTime("2026-12-29T13:47:00+06:00", now).contains("দুপুর ১:৪৭"))
+        assertTrue(formatTime("2025-06-15T18:30:00+06:00", now).contains("২০২৫"))
+        assertTrue(timeLabel("2026-12-29T12:00:00+06:00", now).startsWith("২ ঘণ্টা আগে · "))
+    }
+
+    @Test fun forYouFreshnessDecay() {
+        val now = parseTime("2026-12-29T14:00:00+06:00")
+        fun story(id: String, hoursAgo: Long, district: String) = Story(
+            id, "a", "ক", "শিরোনাম $id", "", "", "",
+            java.time.Instant.ofEpochMilli(now - hoursAgo * 3_600_000L).toString(),
+            "জাতীয়", district, false, "")
+        val freshPlain = story("fresh", 0, "ঢাকা")
+        val oldFollowed = story("old", 72, "নোয়াখালী")
+        val recentFollowed = story("recent", 6, "নোয়াখালী")
+        val ranked = NewsLogic.forYou(
+            listOf(oldFollowed, freshPlain, recentFollowed),
+            emptySet(), setOf("নোয়াখালী"), emptySet(), now)
+        // ৬ ঘণ্টার followed সবার ওপরে; টাটকা সাধারণ ৩ দিনের followed-এর ওপরে
+        assertEquals(listOf("recent", "fresh", "old"), ranked.map { it.id })
+        assertTrue(NewsLogic.scoreAt(freshPlain, emptySet(), setOf("নোয়াখালী"), emptySet(), now) >
+            NewsLogic.scoreAt(oldFollowed, emptySet(), setOf("নোয়াখালী"), emptySet(), now))
+    }
+
+    @Test fun refreshStatusAndUiStateCodec() {
+        val now = 1_000_000_000_000L
+        assertTrue(refreshStatusLabel(RefreshStatus(RefreshState.REFRESHING, now - 300_000), now)
+            .startsWith("হালনাগাদ হচ্ছে…"))
+        assertTrue(refreshStatusLabel(RefreshStatus(RefreshState.SUCCESS, now - 300_000), now)
+            .contains("৫ মিনিট আগে"))
+        assertTrue(refreshStatusLabel(RefreshStatus(RefreshState.OFFLINE, now - 3600_000), now)
+            .startsWith("অফলাইন — সংরক্ষিত খবর"))
+        assertTrue(refreshStatusLabel(RefreshStatus(RefreshState.IDLE, now - 60_000), now)
+            .startsWith("সংরক্ষিত খবর"))
+        val state = SavedUiState(
+            stack = listOf(
+                UiStateCodec.screenToken("tab", "latest"),
+                UiStateCodec.screenToken("list", "district:নোয়াখালী", "নোয়াখালী জেলার খবর: সব")),
+            tab = "latest", latestCat = "খেলা", searchQuery = "ফেরি",
+            scrollPositions = mapOf("latest" to 420))
+        val back = UiStateCodec.decode(UiStateCodec.encode(state))!!
+        assertEquals(state, back)
+        assertEquals("list", UiStateCodec.parseScreenToken(back.stack[1])!!.first)
+        assertNull(UiStateCodec.decode("ভাঙা json"))
+        assertNull(UiStateCodec.decode(null))
+    }
+
     @Test fun parseOldHomeSchema() {
         // v1.2.0-র bug: /api/home-এ stories ছিল না, latest/ownLatest/breaking ছিল —
         // parser ফাঁকা feed পেয়ে অ্যাপ "অফলাইন" দেখাত। এখন union + dedup।

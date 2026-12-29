@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Adaptive icon foreground: সাদা খবরের কাগজ, নীল headline, লাল দাগ।
+  সব আঁকা মাঝের safe zone-এর (108-এর মধ্যে ~34..74 x, 30..78 y) ভিতরে,
+  তাই গোল/চৌকো যেকোনো launcher mask-এ কাটা পড়বে না (audit ৪১)।
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- কাগজ -->
+    <path android:fillColor="#ffffff"
+        android:pathData="M38,30h32a4,4 0,0 1,4 4v40a4,4 0,0 1,-4 4h-32a4,4 0,0 1,-4 -4v-40a4,4 0,0 1,4 -4z"/>
+    <!-- headline -->
+    <path android:fillColor="#0a3c75" android:pathData="M40,38h28v6h-28z"/>
+    <!-- লেখার লাইন -->
+    <path android:fillColor="#8aa5c4" android:pathData="M40,49h28v3.5h-28zM40,56h28v3.5h-28zM40,63h18v3.5h-18z"/>
+    <!-- লাল দাগ -->
+    <path android:fillColor="#d92d20" android:pathData="M40,69.5h28v4h-28z"/>
+</vector>

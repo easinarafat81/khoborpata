@@ -140,8 +140,10 @@ export function normalizeAppUpdate(input, base = DEFAULT_APP_UPDATE) {
   return { ok: true, value: v };
 }
 
+// Bot পরিচয়: ব্যক্তিগত email প্রকাশ্যে নয় (audit #৪২) — যোগাযোগের
+// পথ API root; সংস্করণ backend-এর সঙ্গে মিলিয়ে হালনাগাদ রাখতে হবে
 export const USER_AGENT =
-  "KhoborPataBot/1.3 (Bangla news aggregator; headline+summary+link only; contact: easinarafat7star@gmail.com)";
+  "KhoborPataBot/1.4 (Bangla news aggregator; headline+summary+link only; +https://khoborpata-api.nsdnirob-93.workers.dev/)";
 
 export const LIMITS = {
   perSourceItems: 40,      // এক ingestion-এ প্রতি source সর্বোচ্চ item (CPU বাঁচাতে)

@@ -8,8 +8,8 @@ import android.graphics.Color
  */
 data class ColorTokens(
     val primary: Int, val onPrimary: Int, val primaryContainer: Int, val onPrimaryContainer: Int,
-    val secondary: Int, val secondaryContainer: Int, val onSecondaryContainer: Int,
-    val tertiary: Int, val tertiaryContainer: Int,
+    val secondary: Int, val onSecondary: Int, val secondaryContainer: Int, val onSecondaryContainer: Int,
+    val tertiary: Int, val onTertiary: Int, val tertiaryContainer: Int, val onTertiaryContainer: Int,
     val background: Int, val surface: Int,
     val surfaceContainerLow: Int, val surfaceContainer: Int, val surfaceContainerHigh: Int,
     val onSurface: Int, val onSurfaceVariant: Int,
@@ -26,8 +26,8 @@ object Themes {
     val light = ColorTokens(
         primary = hex("#0B4F8C"), onPrimary = hex("#FFFFFF"),
         primaryContainer = hex("#D6E6F5"), onPrimaryContainer = hex("#0A2E4F"),
-        secondary = hex("#B3261E"), secondaryContainer = hex("#F9DEDC"), onSecondaryContainer = hex("#5F1410"),
-        tertiary = hex("#8A6100"), tertiaryContainer = hex("#F5E3B8"),
+        secondary = hex("#B3261E"), onSecondary = hex("#FFFFFF"), secondaryContainer = hex("#F9DEDC"), onSecondaryContainer = hex("#5F1410"),
+        tertiary = hex("#7A5600"), onTertiary = hex("#FFFFFF"), tertiaryContainer = hex("#F5E3B8"), onTertiaryContainer = hex("#4A3400"),
         background = hex("#F7F9FC"), surface = hex("#FFFFFF"),
         surfaceContainerLow = hex("#F1F4F9"), surfaceContainer = hex("#E9EEF5"), surfaceContainerHigh = hex("#DFE6F0"),
         onSurface = hex("#171C24"), onSurfaceVariant = hex("#5A6472"),
@@ -39,8 +39,8 @@ object Themes {
     val dark = ColorTokens(
         primary = hex("#9CC8F5"), onPrimary = hex("#0A2E4F"),
         primaryContainer = hex("#174A73"), onPrimaryContainer = hex("#D6E6F5"),
-        secondary = hex("#F2B8B5"), secondaryContainer = hex("#6E211C"), onSecondaryContainer = hex("#F9DEDC"),
-        tertiary = hex("#E3C078"), tertiaryContainer = hex("#5A4300"),
+        secondary = hex("#F2B8B5"), onSecondary = hex("#5F1410"), secondaryContainer = hex("#6E211C"), onSecondaryContainer = hex("#F9DEDC"),
+        tertiary = hex("#E3C078"), onTertiary = hex("#3B2A00"), tertiaryContainer = hex("#5A4300"), onTertiaryContainer = hex("#F5E3B8"),
         background = hex("#0E141C"), surface = hex("#141C26"),
         surfaceContainerLow = hex("#1A2431"), surfaceContainer = hex("#212E3E"), surfaceContainerHigh = hex("#2A3A4E"),
         onSurface = hex("#E6EDF5"), onSurfaceVariant = hex("#A8B4C2"),
@@ -52,11 +52,11 @@ object Themes {
     val sepia = ColorTokens(
         primary = hex("#7A4B12"), onPrimary = hex("#FFFFFF"),
         primaryContainer = hex("#F0DFC0"), onPrimaryContainer = hex("#4A2E08"),
-        secondary = hex("#A63A2E"), secondaryContainer = hex("#F3D9D2"), onSecondaryContainer = hex("#5F2018"),
-        tertiary = hex("#8A6100"), tertiaryContainer = hex("#F5E3B8"),
+        secondary = hex("#A63A2E"), onSecondary = hex("#FFFFFF"), secondaryContainer = hex("#F3D9D2"), onSecondaryContainer = hex("#5F2018"),
+        tertiary = hex("#7A5600"), onTertiary = hex("#FFFFFF"), tertiaryContainer = hex("#F5E3B8"), onTertiaryContainer = hex("#4A3400"),
         background = hex("#F6EEDD"), surface = hex("#FBF5E8"),
         surfaceContainerLow = hex("#F3E9D2"), surfaceContainer = hex("#EBDCBE"), surfaceContainerHigh = hex("#E0CDA6"),
-        onSurface = hex("#3B2F1E"), onSurfaceVariant = hex("#7A6A4F"),
+        onSurface = hex("#3B2F1E"), onSurfaceVariant = hex("#66573D"),
         outline = hex("#C9B183"), outlineVariant = hex("#DECDAC"),
         inverseSurface = hex("#3B2F1E"), inverseOnSurface = hex("#F6EEDD"),
         error = hex("#A63A2E"),
@@ -69,9 +69,16 @@ object Themes {
         else -> light
     }
 
+    /** "system" পছন্দ: ফোনের dark mode অনুসরণ (systemDark = uiMode night)। */
+    fun of(name: String, systemDark: Boolean): ColorTokens = when (name) {
+        "system" -> if (systemDark) dark else light
+        else -> of(name)
+    }
+
     fun label(name: String): String = when (name) {
         "dark" -> "ডার্ক"
         "sepia" -> "সেপিয়া"
+        "system" -> "ফোনের সঙ্গে মিলিয়ে"
         else -> "লাইট"
     }
 }
@@ -85,10 +92,10 @@ object Type {
     const val titleSmall = 14f
     const val bodyLarge = 16f
     const val bodyMedium = 14f
-    const val bodySmall = 12.5f
+    const val bodySmall = 13f
     const val labelLarge = 14f
     const val labelMedium = 12f
-    const val labelSmall = 11f
+    const val labelSmall = 11.5f
 }
 
 /** Shape radius (dp) */
@@ -126,3 +133,12 @@ fun blendColor(a: Int, b: Int, ratio: Float): Int {
 /** Token রঙে alpha বসানো (glass/translucent bar-এর জন্য)। */
 fun withAlpha(color: Int, alpha: Int): Int =
     Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+/** থিমটি গাঢ় কিনা (status/nav bar আইকনের রঙ ঠিক করতে) — token থেকেই হিসাব। */
+fun ColorTokens.isDark(): Boolean {
+    fun lum(c: Int): Double {
+        fun ch(v: Int): Double { val x = v / 255.0; return if (x <= 0.03928) x / 12.92 else Math.pow((x + 0.055) / 1.055, 2.4) }
+        return 0.2126 * ch(Color.red(c)) + 0.7152 * ch(Color.green(c)) + 0.0722 * ch(Color.blue(c))
+    }
+    return lum(background) < 0.18
+}

@@ -1,5 +1,5 @@
 -- খবরপাতা D1 schema (আলাদা নতুন database: khoborpata-db)
--- চালানো (deploy ধাপে, এখন নয়): npx wrangler d1 execute khoborpata-db --file=schema.sql
+-- চালানো (নতুন DB হলে; live DB-তে ইতিমধ্যে চলেছে): npx wrangler d1 execute khoborpata-db --remote --file=schema.sql
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -12,7 +12,7 @@ INSERT OR IGNORE INTO meta(key, value) VALUES ('ai_summary', '0');
 -- versionCode/versionName বর্তমান android build.gradle.kts অনুযায়ী; admin API দিয়ে বদলায়।
 -- আগের তৈরি DB-তে এই সারি না থাকলেও code default ব্যবহার করে, admin বদলে সারি তৈরি হয়।)
 INSERT OR IGNORE INTO meta(key, value) VALUES
-  ('app_update', '{"versionCode":1,"versionName":"0.1.0-mvp","apkUrl":null,"notes":"","mandatory":false}');
+  ('app_update', '{"versionCode":5,"versionName":"1.3.0","apkUrl":null,"notes":"","mandatory":false}');
 
 CREATE TABLE IF NOT EXISTS sources (
   id TEXT PRIMARY KEY,
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS stories (
   auto_summary TEXT,          -- JSON cache: {text,bullets[],limited,method}
   summary_hash TEXT           -- title+summary/body hash; বদলালে সামারি আবার তৈরি
 );
--- আগের তৈরি table থাকলে (deploy এখনো হয়নি, তবু): 
+-- আগের তৈরি table-এ column না থাকলে:
 -- ALTER TABLE stories ADD COLUMN auto_summary TEXT;
 -- ALTER TABLE stories ADD COLUMN summary_hash TEXT;
 CREATE INDEX IF NOT EXISTS idx_stories_published ON stories(published_at DESC);

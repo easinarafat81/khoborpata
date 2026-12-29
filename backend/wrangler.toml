@@ -18,10 +18,9 @@ binding = "DB"
 database_name = "khoborpata-db"
 database_id = "7ee1efaa-2760-4573-86c7-c3aaf16b9041"
 
-# আলাদা KV namespace (config cache-এর জায়গা) — তৈরি ও live
-[[kv_namespaces]]
-binding = "CONFIG_KV"
-id = "4b8c92e57fa34ffb9f6800b606cfb853"
+# KV namespace তৈরি আছে কিন্তু binding রাখা হয়নি: code-এ KV ব্যবহার
+# নেই (config D1 থেকেই আসে, admin rate limit in-memory — সৎ সীমা
+# README-তে)। দরকার হলে binding আবার যোগ করা যাবে; namespace মোছা হয়নি।
 
 # ঐচ্ছিক Workers AI binding (auto summary উন্নত স্তর)। Binding live;
 # admin toggle aiSummary default OFF — ON না করলে কোনো AI call/neurons খরচ নয়।

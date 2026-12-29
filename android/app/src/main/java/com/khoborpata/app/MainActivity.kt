@@ -1,26 +1,35 @@
 package com.khoborpata.app
 
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -51,6 +60,11 @@ sealed class Screen {
 }
 
 class MainActivity : Activity() {
+    companion object {
+        val TAB_NAMES = setOf("home", "latest", "cats", "saved", "my")
+        val LIST_KINDS = setOf("category", "district", "source")
+    }
+
     lateinit var prefs: Prefs
     lateinit var feed: Feed
     lateinit var auth: GoogleAuthGateway
@@ -65,8 +79,6 @@ class MainActivity : Activity() {
 
     // --- অটো আপডেট / refresh অবস্থা ---
     var feedOrigin: FeedOrigin = FeedOrigin.SEED
-    var lastUpdatedAt: Long = 0L
-    var isLiveFeed = false
     var lastOfflineSnackbarAt = 0L
     var pendingFeed: Feed? = null
     var pendingNewCount = 0
@@ -86,41 +98,126 @@ class MainActivity : Activity() {
         refreshFromApi(mode = RefreshMode.AUTO)
         scheduleAutoRefresh()
     }
-    private val imageCache = object : LinkedHashMap<String, Bitmap>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean = size > 24
-    }
+    // ছবির cache এখন ImageCache-এ (Api.kt) — নিজের map নয় (audit ২৭)
+    // In-app browser-এর চলমান অবস্থা: render-এ WebView পুনর্ব্যবহারের জন্য
+    var browserScreenUrl: String = ""   // যে URL-এর জন্য WebView তৈরি
+    var browserUrl: String = ""         // navigation-এর পর বর্তমান URL
+    var browserErrorBox: LinearLayout? = null
+    var browserDomainText: TextView? = null
+    var browserError: Triple<String, String, String>? = null // শিরোনাম, বার্তা, ব্যর্থ URL
+    private val refreshListener: (RefreshStatus) -> Unit = { status -> onRefreshStatusChanged(status) }
+    private var uiStateSaveRunnable: Runnable? = null
 
     var latestCat = "সব"; var latestSource = "সব"
     var compareSort = "time"
     var searchQuery = ""
     var onboardStep = 0
+    var onboardDistrictQuery = ""
+    // edge-to-edge insets (px) + মাপা bar উচ্চতা — বড় ফন্টেও padding ঠিক থাকবে
+    var insetTop = 0; var insetBottom = 0; var insetLeft = 0; var insetRight = 0
+    var measuredAppBarPx = 0; var measuredNavPx = 0; var measuredBrowserBarPx = 0
+    private var snackbarDismiss: Runnable? = null
+    private var searchDebounce: Runnable? = null
+    private var sheetDismissible = true
+    private var sheetOnUserDismiss: (() -> Unit)? = null
+    private var searchFocusPending = false
     val tmpDistricts = mutableSetOf<String>(); val tmpTopics = mutableSetOf<String>(); val tmpSources = mutableSetOf<String>()
 
-    val t: ColorTokens get() = Themes.of(prefs.theme)
+    val systemDark: Boolean
+        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+    /** "system" হলে ফোনের dark mode অনুসরণ; নইলে বাছাই করা থিম। */
+    val effectiveTheme: String
+        get() = if (prefs.theme == "system") (if (systemDark) "dark" else "light") else prefs.theme
+    val t: ColorTokens get() = Themes.of(prefs.theme, systemDark)
     val ui: Ui get() = Ui(this, t, prefs.fontScale)
     fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     fun visible() = NewsLogic.visible(feed, prefs.blockedSources, prefs.blockedKeywords)
     fun story(id: String) = feed.stories.firstOrNull { it.id == id }
+
+    /**
+     * আপেক্ষিক সময় ("২ ঘণ্টা আগে") — Data.kt-র formatTime না ছুঁয়ে নিজের helper।
+     * ভুল/খালি তারিখে কাঁচা ISO নয়; ভবিষ্যতের তারিখে "এইমাত্র" (ঘড়ির ফারাক সুরক্ষা)।
+     */
+    fun relativeTime(iso: String, nowMs: Long = System.currentTimeMillis()): String {
+        val ms = parseTime(iso)
+        if (ms <= 0L) return "সময় জানা নেই"
+        val diff = nowMs - ms
+        if (diff < 60_000L) return "এইমাত্র"
+        val min = diff / 60_000L
+        if (min < 60) return bnNum(min.toInt()) + " মিনিট আগে"
+        val hours = min / 60
+        if (hours < 24) return bnNum(hours.toInt()) + " ঘণ্টা আগে"
+        val days = hours / 24
+        if (days < 7) return bnNum(days.toInt()) + " দিন আগে"
+        return formatTime(iso)
+    }
+
+    /** পূর্ণ তারিখ নিরাপদে — ভুল তারিখে কাঁচা লেখা UI-তে নয়। */
+    fun safeFullTime(iso: String): String =
+        if (parseTime(iso) <= 0L) "সময় জানা নেই" else formatTime(iso)
+
+    // ---- backend count/health (Data.kt-র Feed.categoryCounts / Source health) ----
+    /** বিভাগের মোট খবর: backend count থাকলে সেটা, নইলে হাতে থাকা feed থেকে হিসাব। */
+    fun categoryCount(cat: String): Int =
+        feed.categoryCounts[cat] ?: visible().count { it.category == cat }
+
+    fun sourceHealthOk(src: Source): Boolean? = src.healthOk
+    fun sourceLastSuccessAt(src: Source): String = src.lastSuccessAt
+    /** itemCount -১ = অজানা (পুরোনো data) — তখন feed থেকে গোনা হয়। */
+    fun sourceItemCount(src: Source): Int? = src.itemCount.takeIf { it >= 0 }
+
+    /** পত্রিকার অবস্থা-লেখা: বন্ধ/মৃত/শূন্য হলে সৎ নির্দেশ, নইলে খবরের সংখ্যা। */
+    fun sourceStatusText(src: Source): String {
+        if (!src.enabled) return "এখন পাওয়া যাচ্ছে না — শীঘ্রই আসতে পারে"
+        val items = sourceItemCount(src)
+        val inFeed = visible().count { it.sourceId == src.id }
+        return when {
+            src.healthOk == false -> "এই মুহূর্তে খবর আসছে না — পরে আবার চেষ্টা হবে"
+            items != null && items == 0 && inFeed == 0 -> "এখনো কোনো খবর আসেনি"
+            items != null && items > 0 -> bnNum(items) + "টি খবর"
+            inFeed > 0 -> bnNum(inFeed) + "টি খবর"
+            else -> "এখনো কোনো খবর আসেনি"
+        }
+    }
+    /** অজানা health (null/-১) মৃত নয় — শুধু নিশ্চিত ব্যর্থ/বন্ধ/শূন্যই মৃত। */
+    fun sourceIsDead(src: Source): Boolean =
+        !src.enabled || src.healthOk == false ||
+            (src.itemCount == 0 && visible().none { it.sourceId == src.id })
 
     enum class RefreshMode { STARTUP, MANUAL, PULL, AUTO }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        // নতুন ব্যবহারকারীর default: ফোনের dark/light অনুসরণ (পুরোনোদের বাছাই অটুট)
+        if (!prefs.onboarded && prefs.theme == "light") prefs.theme = "system"
         auth = GoogleAuthGateway(this)
         prefs.refreshMinutes = RefreshLogic.sanitize(prefs.refreshMinutes)
         val initial = Api.loadInitialWithOrigin(this, prefs)
         feed = initial.feed
         feedOrigin = initial.origin
-        lastUpdatedAt = when {
-            prefs.lastFeedAt > 0 -> prefs.lastFeedAt
-            initial.cachedAt > 0 -> initial.cachedAt
-            else -> parseTime(feed.generatedAt)
-        }
         if (prefs.configVersion == 0) prefs.configVersion = feed.configVersion
         root = FrameLayout(this)
         setContentView(root)
-        if (!prefs.onboarded) stack.add(Screen.Onboarding) else stack.add(Screen.Tab("home"))
+        // Android 15 edge-to-edge: system bar-এর insets ধরে padding (render-এ ব্যবহার)
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val bars = if (Build.VERSION.SDK_INT >= 30)
+                insets.getInsets(WindowInsets.Type.systemBars())
+            else @Suppress("DEPRECATION") android.graphics.Insets.of(
+                insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+            val changed = bars.top != insetTop || bars.bottom != insetBottom ||
+                bars.left != insetLeft || bars.right != insetRight
+            insetTop = bars.top; insetBottom = bars.bottom
+            insetLeft = bars.left; insetRight = bars.right
+            if (changed && ::feed.isInitialized) render()
+            insets
+        }
+        root.requestApplyInsets()
+        // Process death-এর পর আগের পাতা/tab/filter/search/scroll ফেরত (audit ৩৬)
+        if (!prefs.onboarded) stack.add(Screen.Onboarding) else restoreUiState()
+        Api.addRefreshListener(refreshListener)
         render()
         refreshFromApi(mode = RefreshMode.STARTUP)
         checkForUpdate(manual = false)
@@ -138,19 +235,28 @@ class MainActivity : Activity() {
         pendingInstallFile?.let { file ->
             if (file.exists() && canInstallPackages()) {
                 pendingInstallFile = null
-                showInfoDialog("আপডেট install করুন", "অনুমতি দেওয়া হয়েছে। এখন নতুন সংস্করণ install করা যাবে।",
-                    "Install করুন") { launchInstall(file) }
+                showInfoDialog("আপডেট বসান", "অনুমতি দেওয়া হয়েছে। এখন নতুন সংস্করণ বসানো যাবে।",
+                    "বসান") { launchInstall(file) }
             }
         }
     }
 
     override fun onPause() {
         handler.removeCallbacks(autoRefreshRunnable) // background-এ timer বন্ধ, leak নয়
+        // process death-এর আগে scrollসহ অবস্থা সংরক্ষণ (audit ৩৬)
+        if (::prefs.isInitialized) {
+            stack.lastOrNull()?.let { scr ->
+                currentScroll?.let { scrollPositions[screenKey(scr)] = it.scrollY }
+            }
+            saveUiState()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(autoRefreshRunnable)
+        uiStateSaveRunnable?.let { handler.removeCallbacks(it) }
+        Api.removeRefreshListener(refreshListener)
         destroyWebView()
         super.onDestroy()
     }
@@ -166,7 +272,11 @@ class MainActivity : Activity() {
         refreshFromApi(mode = if (showToast) RefreshMode.MANUAL else RefreshMode.STARTUP)
 
     fun refreshFromApi(mode: RefreshMode) {
-        if (isRefreshing) { pullLayout?.setRefreshing(false); return }
+        if (isRefreshing) {
+            pullLayout?.setRefreshing(false)
+            if (mode == RefreshMode.MANUAL) snackbar("হালনাগাদ চলছে… একটু অপেক্ষা করুন")
+            return
+        }
         isRefreshing = true
         if (mode == RefreshMode.MANUAL && stack.lastOrNull() is Screen.Tab) {
             showSkeleton = true; render()
@@ -180,8 +290,6 @@ class MainActivity : Activity() {
                 showSkeleton = false
                 pullLayout?.setRefreshing(false)
                 if (fresh != null) {
-                    isLiveFeed = true
-                    lastUpdatedAt = prefs.lastFeedAt
                     val configChanged = fresh.configVersion != oldConfig
                     prefs.configVersion = fresh.configVersion
                     when {
@@ -189,7 +297,7 @@ class MainActivity : Activity() {
                         configChanged -> {
                             feed = fresh; pendingFeed = null
                             if (stack.lastOrNull() !is Screen.Browser) render()
-                            snackbar("Admin পরিবর্তন হালনাগাদ হয়েছে")
+                            snackbar("সার্ভারের পরিবর্তন হালনাগাদ হয়েছে")
                         }
                         // অটো refresh-এ নতুন খবর: পর্দা না নাড়িয়ে pill
                         mode == RefreshMode.AUTO && RefreshLogic.shouldShowPill(oldIds, fresh, false) -> {
@@ -208,7 +316,6 @@ class MainActivity : Activity() {
                     }
                 } else {
                     // API না পেলে seed/cache-ই চলবে — সৎ নির্দেশ, ভুল "নেট নেই" নয়
-                    isLiveFeed = false
                     if (mode == RefreshMode.MANUAL || mode == RefreshMode.PULL) {
                         render()
                         // অফলাইন বার্তা ১০ মিনিটে একবারের বেশি নয় — বিরক্তি নয়,
@@ -236,10 +343,21 @@ class MainActivity : Activity() {
         snackbar("নতুন খবর দেখাচ্ছে")
     }
 
-    fun feedStatusText(): String {
-        val updated = lastUpdatedLabel(lastUpdatedAt, System.currentTimeMillis())
-        return if (isLiveFeed) "সর্বশেষ হালনাগাদ: $updated"
-        else "অফলাইন তথ্য · $updated"
+    /** সৎ হালনাগাদ-অবস্থা Api.refreshStatus থেকে (audit ২৬) — cache থাকলেই "অফলাইন" নয়। */
+    fun feedStatusText(): String = refreshStatusLabel(Api.refreshStatus)
+
+    fun refreshDotColor(status: RefreshStatus): Int = when (status.state) {
+        RefreshState.SUCCESS -> t.tertiary
+        RefreshState.REFRESHING -> t.primary
+        RefreshState.OFFLINE -> t.error
+        RefreshState.IDLE -> t.secondary
+    }
+
+    /** অবস্থা বদলালে শুধু status সারি হালনাগাদ — পুরো render নয়, পড়া/scroll নাড়াবে না। */
+    fun onRefreshStatusChanged(status: RefreshStatus) {
+        if (!::root.isInitialized) return
+        root.findViewWithTag<TextView>("feedStatusText")?.text = refreshStatusLabel(status)
+        root.findViewWithTag<View>("feedStatusDot")?.background = ui.circle(refreshDotColor(status))
     }
 
     // ---------- অ্যাপ update ----------
@@ -286,14 +404,14 @@ class MainActivity : Activity() {
             closeSheet(); downloadUpdate(manifest)
         }.apply { layoutParams = u.lp(top = Space.lg) })
         if (!manifest.mandatory) col.addView(u.textButton("পরে") { closeSheet() })
-        showSheet("অ্যাপ আপডেট", col)
+        showSheet("অ্যাপ আপডেট", col, dismissible = !manifest.mandatory)
     }
 
     fun downloadUpdate(manifest: AppUpdateManifest) {
         val u = ui
         updateDownloadCancelled = false
         val col = u.vbox()
-        val status = u.bodyMedium("Download শুরু হচ্ছে…", t.onSurfaceVariant)
+        val status = u.bodyMedium("নামানো শুরু হচ্ছে…", t.onSurfaceVariant)
         val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progress = 0
             progressTintList = ColorStateList.valueOf(t.primary)
@@ -303,18 +421,20 @@ class MainActivity : Activity() {
         }
         col.addView(status); col.addView(bar)
         col.addView(u.outlinedButton("বাতিল করুন", "close") {
-            updateDownloadCancelled = true; closeSheet(); snackbar("Download বাতিল হয়েছে")
+            updateDownloadCancelled = true; closeSheet(); snackbar("নামানো বাতিল হয়েছে")
         })
-        showSheet("আপডেট download হচ্ছে", col)
+        showSheet("আপডেট নামানো হচ্ছে", col, onUserDismiss = {
+            updateDownloadCancelled = true; snackbar("নামানো বাতিল হয়েছে")
+        })
         thread {
             val file = Api.downloadApk(this, manifest, { updateDownloadCancelled }) { percent, done, total ->
                 runOnUiThread {
                     if (percent >= 0) {
                         bar.progress = percent
-                        status.text = "Download হচ্ছে… ${bnNum(percent)}% " +
+                        status.text = "নামানো হচ্ছে… ${bnNum(percent)}% " +
                             "(${bnNum((done / 1024).toInt())} KB / ${bnNum((total / 1024).toInt())} KB)"
                     } else {
-                        status.text = "Download হচ্ছে… ${bnNum((done / 1024).toInt())} KB"
+                        status.text = "নামানো হচ্ছে… ${bnNum((done / 1024).toInt())} KB"
                     }
                 }
             }
@@ -322,12 +442,12 @@ class MainActivity : Activity() {
                 if (updateDownloadCancelled) return@runOnUiThread
                 closeSheet()
                 if (file == null || !file.exists() || file.length() <= 0) {
-                    snackbar("Download ব্যর্থ হয়েছে — পরে আবার চেষ্টা করুন")
+                    snackbar("নামানো ব্যর্থ হয়েছে — পরে আবার চেষ্টা করুন")
                 } else if (!canInstallPackages()) {
                     pendingInstallFile = file
-                    showInfoDialog("Install-এর অনুমতি লাগবে",
-                        "খবরপাতা থেকে আপডেট install করতে ফোনের সেটিংসে " +
-                        "‘অজানা অ্যাপ install-এর অনুমতি’ চালু করতে হবে। অনুমতি দিয়ে ফিরে এলেই install এগিয়ে যাবে।",
+                    showInfoDialog("বসানোর অনুমতি লাগবে",
+                        "খবরপাতা থেকে আপডেট বসাতে ফোনের সেটিংসে " +
+                        "‘অজানা অ্যাপ বসানোর অনুমতি’ চালু করতে হবে। অনুমতি দিয়ে ফিরে এলেই বসানো এগিয়ে যাবে।",
                         "সেটিংসে যান") {
                         try {
                             startActivity(Intent(
@@ -349,7 +469,7 @@ class MainActivity : Activity() {
             }
             startActivity(intent)
         } catch (e: Exception) {
-            snackbar("Install শুরু করা যায়নি")
+            snackbar("বসানো শুরু করা যায়নি")
         }
     }
 
@@ -362,6 +482,90 @@ class MainActivity : Activity() {
             .apply { layoutParams = u.lp(top = Space.lg) })
         col.addView(u.textButton("বন্ধ করুন") { closeSheet() })
         showSheet(title, col)
+    }
+
+    // ---------- process death: UI অবস্থা (audit ৩৬) ----------
+    private fun screenToken(screen: Screen): String = when (screen) {
+        is Screen.Onboarding -> UiStateCodec.screenToken("onboarding")
+        is Screen.Tab -> UiStateCodec.screenToken("tab", screen.name)
+        is Screen.Search -> UiStateCodec.screenToken("search")
+        is Screen.Article -> UiStateCodec.screenToken("article", screen.storyId)
+        is Screen.Compare -> UiStateCodec.screenToken("compare", screen.clusterId)
+        is Screen.ListPage -> UiStateCodec.screenToken(
+            "list", screen.kind + "\u0001" + screen.key, screen.title)
+        is Screen.SourcesManage -> UiStateCodec.screenToken("sources")
+        is Screen.KeywordsManage -> UiStateCodec.screenToken("keywords")
+        is Screen.About -> UiStateCodec.screenToken("about")
+        // browser-এ বর্তমান পাতার URL-ই সংরক্ষণ — ফিরলে সেই পাতাতেই যাবে
+        is Screen.Browser -> UiStateCodec.screenToken(
+            "browser", browserUrl.ifEmpty { screen.url }, screen.sourceName)
+    }
+
+    /** token -> Screen; অজানা kind/অবৈধ key হলে null (ওই entry বাদ)। */
+    private fun screenFromToken(token: String): Screen? {
+        val (kind, key, title) = UiStateCodec.parseScreenToken(token) ?: return null
+        return when (kind) {
+            "tab" -> if (key in TAB_NAMES) Screen.Tab(key) else null
+            "search" -> Screen.Search
+            "article" -> if (key.isNotBlank()) Screen.Article(key) else null
+            "compare" -> if (key.isNotBlank()) Screen.Compare(key) else null
+            "list" -> {
+                val parts = key.split("\u0001", limit = 2)
+                if (parts.size == 2 && parts[0] in LIST_KINDS && parts[1].isNotBlank())
+                    Screen.ListPage(title.ifBlank { parts[1] }, parts[0], parts[1]) else null
+            }
+            "sources" -> Screen.SourcesManage
+            "keywords" -> Screen.KeywordsManage
+            "about" -> Screen.About
+            "browser" -> {
+                val scheme = try { Uri.parse(key).scheme?.lowercase() } catch (e: Exception) { null }
+                if (scheme == "http" || scheme == "https")
+                    Screen.Browser(key, title.ifBlank { domainOf(key) }) else null
+            }
+            else -> null // onboarding ও অজানা kind ফেরত আনা হয় না
+        }
+    }
+
+    fun saveUiState() {
+        if (!::prefs.isInitialized || !prefs.onboarded || stack.isEmpty()) return
+        prefs.saveUiState(
+            SavedUiState(
+                stack = stack.map { screenToken(it) },
+                tab = currentTab,
+                latestCat = latestCat,
+                latestSource = latestSource,
+                compareSort = compareSort,
+                searchQuery = searchQuery,
+                scrollPositions = scrollPositions.toMap()
+            )
+        )
+    }
+
+    /** search লেখার সময় প্রতি অক্ষরে নয় — থামলে সংরক্ষণ। */
+    fun scheduleUiStateSave() {
+        uiStateSaveRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable { saveUiState() }
+        uiStateSaveRunnable = runnable
+        handler.postDelayed(runnable, 600)
+    }
+
+    fun restoreUiState() {
+        val saved = prefs.loadUiState()
+        if (saved == null) { stack.add(Screen.Tab("home")); return }
+        currentTab = if (saved.tab in TAB_NAMES) saved.tab else "home"
+        latestCat = saved.latestCat
+        latestSource = saved.latestSource
+        compareSort = if (saved.compareSort == "follow") "follow" else "time"
+        searchQuery = saved.searchQuery
+        scrollPositions.clear(); scrollPositions.putAll(saved.scrollPositions)
+        val restored = saved.stack.mapNotNull { screenFromToken(it) }.toMutableList()
+        if (restored.isEmpty()) restored.add(Screen.Tab(currentTab))
+        // তলায় tab না থাকলে back-এর গন্তব্য থাকে না — tab বসিয়ে দেওয়া
+        if (restored.first() !is Screen.Tab) restored.add(0, Screen.Tab(currentTab))
+        // tab entry আর currentTab একই রাখা (bottom nav-এর নির্বাচন)
+        val tabIndex = restored.indexOfLast { it is Screen.Tab }
+        if (tabIndex >= 0 && restored.size == 1) currentTab = (restored[tabIndex] as Screen.Tab).name
+        stack = restored
     }
 
     // ---------- navigation ----------
@@ -395,7 +599,10 @@ class MainActivity : Activity() {
 
     fun back() {
         when {
-            sheetView != null -> closeSheet()
+            sheetView != null -> if (sheetDismissible) userCloseSheet()
+            stack.lastOrNull() is Screen.Onboarding && onboardStep > 0 -> {
+                onboardStep--; render(forward = false)
+            }
             drawerOpen -> { drawerOpen = false; render() }
             stack.lastOrNull() is Screen.Browser && webView?.canGoBack() == true -> webView?.goBack()
             stack.size > 1 -> {
@@ -413,57 +620,111 @@ class MainActivity : Activity() {
     fun destroyWebView() {
         webView?.let { wv ->
             (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.stopLoading(); wv.webChromeClient = null; wv.webViewClient = WebViewClient()
+            wv.stopLoading()
+            wv.webChromeClient = null
+            wv.webViewClient = WebViewClient()
+            wv.setDownloadListener(null)
+            wv.clearHistory()
             wv.destroy()
         }
         webView = null
+        browserScreenUrl = ""; browserUrl = ""
+        browserErrorBox = null; browserDomainText = null; browserError = null
     }
 
     // ---------- snackbar ----------
-    fun snackbar(msg: String) {
+    fun snackbar(msg: String, actionLabel: String? = null, action: (() -> Unit)? = null) {
         if (!::root.isInitialized) { pendingSnackbar = msg; return }
-        showSnackbar(msg)
+        showSnackbar(msg, actionLabel, action)
     }
 
-    private fun showSnackbar(msg: String) {
+    private fun showSnackbar(msg: String, actionLabel: String? = null, action: (() -> Unit)? = null) {
         val u = ui
+        snackbarDismiss?.let { handler.removeCallbacks(it) }
         // আগের snackbar সরাও
         for (i in root.childCount - 1 downTo 0) {
             if (root.getChildAt(i).tag == "snackbar") root.removeViewAt(i)
         }
         val isBrowser = stack.lastOrNull() is Screen.Browser
         val isOnboarding = stack.lastOrNull() is Screen.Onboarding
-        val bottom = if (isBrowser || isOnboarding) Space.lg else 96 // nav bar-এর ওপরে, ঢাকবে না
+        // nav-এর প্রকৃত মাপা উচ্চতা + system inset-এর ওপরে — label ঢাকবে না
+        val navPx = if (isBrowser || isOnboarding) 0
+            else if (measuredNavPx > 0) measuredNavPx else dp(84) + insetBottom
+        val bottomPx = navPx + dp(Space.md) + if (isBrowser || isOnboarding) insetBottom else 0
         val bar = u.hbox().apply {
             tag = "snackbar"
             background = u.shape(t.inverseSurface, Shape.sm)
             elevation = u.dpF(6f)
-            setPadding(dp(Space.lg), dp(Space.md), dp(Space.md), dp(Space.md))
+            setPadding(dp(Space.lg), dp(Space.sm), dp(Space.sm), dp(Space.sm))
+            minimumHeight = dp(48)
+            contentDescription = msg
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
-            ).apply { setMargins(dp(Space.lg), 0, dp(Space.lg), dp(bottom)) }
+            ).apply { setMargins(dp(Space.lg) + insetLeft, 0, dp(Space.lg) + insetRight, bottomPx) }
         }
-        bar.addView(u.bodyMedium(msg, t.inverseOnSurface).apply { layoutParams = u.lp(w = 0, weight = 1f) })
-        bar.addView(u.iconButton("close", t.inverseOnSurface, null, "বন্ধ করুন") { root.removeView(bar) })
+        bar.addView(u.bodyMedium(msg, t.inverseOnSurface).apply {
+            layoutParams = u.lp(w = 0, weight = 1f); maxLines = 3
+        })
+        fun dismiss() {
+            snackbarDismiss?.let { handler.removeCallbacks(it) }
+            if (bar.parent != null) bar.animate().alpha(0f).translationY(dp(16).toFloat()).setDuration(180)
+                .withEndAction { root.removeView(bar) }.start()
+        }
+        if (actionLabel != null && action != null) {
+            bar.addView(u.textButton(actionLabel, null, t.inverseOnSurface) {
+                dismiss(); action()
+            })
+        }
+        bar.addView(u.iconButton("close", t.inverseOnSurface, null, "বার্তা বন্ধ করুন") { dismiss() })
+        // পাশে swipe করে সরানো যায়
+        var downX = 0f; var downY = 0f
+        bar.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = event.rawX; downY = event.rawY; true }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    if (kotlin.math.abs(dx) > kotlin.math.abs(event.rawY - downY)) {
+                        v.translationX = dx
+                        v.alpha = (1f - kotlin.math.abs(dx) / (v.width.coerceAtLeast(1) * 0.6f)).coerceIn(0.2f, 1f)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dx = event.rawX - downX
+                    if (kotlin.math.abs(dx) > dp(72)) {
+                        snackbarDismiss?.let { handler.removeCallbacks(it) }
+                        v.animate().translationX(if (dx > 0) v.width.toFloat() else -v.width.toFloat())
+                            .alpha(0f).setDuration(180).withEndAction { root.removeView(bar) }.start()
+                    } else {
+                        v.animate().translationX(0f).alpha(1f).setDuration(160).start()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
         root.addView(bar)
+        bar.announceForAccessibility(msg)
         bar.translationY = dp(24).toFloat(); bar.alpha = 0f
         bar.animate().translationY(0f).alpha(1f).setDuration(220).start()
-        handler.postDelayed({
-            if (bar.parent != null) bar.animate().alpha(0f).translationY(dp(16).toFloat()).setDuration(200)
-                .withEndAction { root.removeView(bar) }.start()
-        }, 3200)
+        val dismissRunnable = Runnable { dismiss() }
+        snackbarDismiss = dismissRunnable
+        handler.postDelayed(dismissRunnable, if (actionLabel != null) 6000 else 4000)
     }
 
     // ---------- bottom sheet ----------
-    fun showSheet(title: String, content: LinearLayout) {
+    fun showSheet(title: String, content: LinearLayout, dismissible: Boolean = true,
+                  onUserDismiss: (() -> Unit)? = null) {
         closeSheet()
+        sheetDismissible = dismissible
+        sheetOnUserDismiss = onUserDismiss
         val u = ui
         val wrap = FrameLayout(this).apply { tag = "sheet" }
         val scrim = View(this).apply {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             alpha = 0f
-            setOnClickListener { closeSheet() }
+            setOnClickListener { if (sheetDismissible) userCloseSheet() }
         }
         wrap.addView(scrim)
         val sheet = u.vbox().apply {
@@ -475,11 +736,13 @@ class MainActivity : Activity() {
                 )
             }
             elevation = u.dpF(8f)
-            setPadding(dp(Space.xxl), dp(Space.md), dp(Space.xxl), dp(Space.xxl))
+            setPadding(dp(Space.xxl), dp(Space.md), dp(Space.xxl), dp(Space.xxl) + insetBottom)
+            val sheetW = minOf(resources.displayMetrics.widthPixels, dp(560))
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
+                sheetW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             )
             isClickable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         sheet.addView(View(this).apply {
             background = u.shape(t.outline, Shape.full)
@@ -488,7 +751,22 @@ class MainActivity : Activity() {
             }
         })
         sheet.addView(u.titleLarge(title).apply { layoutParams = u.lp(bottom = Space.lg) })
-        sheet.addView(content)
+        // লম্বা sheet ছোট পর্দা/বড় ফন্টে scroll হবে, ওপরে আটকে যাবে না
+        val sheetScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addView(content)
+        }
+        sheet.addView(sheetScroll)
+        sheet.post {
+            val maxH = (resources.displayMetrics.heightPixels * 0.85f).toInt()
+            if (sheet.height > maxH) {
+                sheet.layoutParams = (sheet.layoutParams as FrameLayout.LayoutParams).apply { height = maxH }
+                sheetScroll.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                sheet.requestLayout()
+            }
+        }
         wrap.addView(sheet)
         root.addView(wrap)
         sheetView = wrap
@@ -500,6 +778,15 @@ class MainActivity : Activity() {
     fun closeSheet() {
         sheetView?.let { root.removeView(it) }
         sheetView = null
+        sheetDismissible = true
+        sheetOnUserDismiss = null
+    }
+
+    /** ব্যবহারকারী নিজে sheet বন্ধ করলে (scrim/back) — download বাতিলের মতো কাজ এখানে। */
+    fun userCloseSheet() {
+        val cb = sheetOnUserDismiss
+        closeSheet()
+        cb?.invoke()
     }
 
     fun sheetOption(iconName: String, label: String, sub: String, selected: Boolean, onClick: () -> Unit): LinearLayout {
@@ -510,6 +797,7 @@ class MainActivity : Activity() {
             background = if (selected) u.rippleBg(t.primaryContainer, Shape.md, t.primary)
                          else u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
             isClickable = true; isFocusable = true
+            u.markButton(this, label + if (sub.isNotEmpty()) " — $sub" else "", selected)
             layoutParams = u.lp(bottom = Space.sm)
             setOnClickListener { onClick() }
         }
@@ -528,9 +816,11 @@ class MainActivity : Activity() {
         val u = ui
         val col = u.vbox()
         listOf(
+            Triple("system", "contrast", "ফোনের সঙ্গে মিলিয়ে"),
             Triple("light", "sun", "লাইট"), Triple("dark", "moon", "ডার্ক"), Triple("sepia", "contrast", "সেপিয়া")
         ).forEach { (key, icon, label) ->
-            col.addView(sheetOption(icon, label, "", prefs.theme == key) {
+            col.addView(sheetOption(icon, label,
+                if (key == "system") "ফোন গাঢ় মোডে থাকলে অ্যাপও গাঢ় হবে" else "", prefs.theme == key) {
                 prefs.theme = key; closeSheet(); render(); snackbar("থিম: $label")
             })
         }
@@ -555,11 +845,14 @@ class MainActivity : Activity() {
         closeSheet()
         root.removeAllViews()
         root.setBackgroundColor(t.background)
+        // থিম অনুযায়ী window/status/nav রঙ; nav রঙ bottom nav-এর পটভূমির সঙ্গে একই
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(t.background))
         window.statusBarColor = t.surface
-        window.navigationBarColor = t.surfaceContainer
+        window.navigationBarColor = t.surface
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility =
-            if (prefs.theme == "dark") 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            if (t.isDark()) 0
+            else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
 
         val screen = stack.lastOrNull() ?: Screen.Tab("home")
         val isOnboarding = screen is Screen.Onboarding
@@ -574,16 +867,31 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
+        // বড় পর্দায় (tablet/landscape) content মাঝখানে সর্বোচ্চ ৭২০dp — লম্বা লাইন নয়
+        fun centerMaxWidth(child: View): FrameLayout {
+            val maxW = dp(720)
+            val screenW = resources.displayMetrics.widthPixels
+            val holder = FrameLayout(this)
+            val w = if (screenW > maxW) maxW else ViewGroup.LayoutParams.MATCH_PARENT
+            holder.addView(child, FrameLayout.LayoutParams(
+                w, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL or Gravity.TOP))
+            return holder
+        }
         if (isBrowser) {
-            content.setPadding(0, dp(68), 0, 0)
+            val browserTop = if (measuredBrowserBarPx > 0) measuredBrowserBarPx else dp(68) + insetTop
+            content.setPadding(insetLeft, browserTop, insetRight, insetBottom)
             content.addView(browserView(screen as Screen.Browser))
             pullLayout = null
         } else {
             val scroll = ScrollView(this).apply {
                 setBackgroundColor(t.background)
                 isFillViewport = true
-                // content bar-এর পেছনে যাবে, কিন্তু শুরু/শেষে আটকাবে না
-                setPadding(0, if (isOnboarding) 0 else dp(68), 0, if (isOnboarding) 0 else dp(100))
+                // bar-এর প্রকৃত মাপা উচ্চতা অনুযায়ী padding — বড় ফন্টে কার্ড ঢাকবে না
+                val topPad = if (isOnboarding) insetTop
+                    else if (measuredAppBarPx > 0) measuredAppBarPx + dp(Space.sm) else dp(68) + insetTop
+                val bottomPad = if (isOnboarding) insetBottom + dp(96)
+                    else if (measuredNavPx > 0) measuredNavPx + dp(Space.md) else dp(100) + insetBottom
+                setPadding(insetLeft, topPad, insetRight, bottomPad)
                 clipToPadding = false
                 setOnScrollChangeListener { _, _, scrollY, _, _ -> onContentScrolled(scrollY) }
             }
@@ -604,7 +912,10 @@ class MainActivity : Activity() {
                     is Screen.Browser -> u.vbox()
                 }
             }
-            scroll.addView(body)
+            scroll.addView(centerMaxWidth(body).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            })
             currentScroll = scroll
             val restoreY = if (forward == true) 0 else scrollPositions[screenKey(screen)] ?: 0
             if (restoreY > 0) scroll.post { scroll.scrollTo(0, restoreY) }
@@ -620,26 +931,74 @@ class MainActivity : Activity() {
                 pull.addView(scroll, FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                 pull.attachIndicator()
+                pull.topInsetPx = if (measuredAppBarPx > 0) measuredAppBarPx else dp(64) + insetTop
                 if (isRefreshing) pull.setRefreshing(true)
                 pullLayout = pull
                 content.addView(pull)
             }
         }
         shell.addView(content)
+        var topBarView: View? = null
+        var navView: View? = null
         when {
-            isBrowser -> shell.addView(browserBar(screen as Screen.Browser).apply {
+            isBrowser -> { val b = browserBar(screen as Screen.Browser); topBarView = b; shell.addView(b.apply {
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
-            })
-            !isOnboarding -> shell.addView(appBar(screen).apply {
+            }) }
+            !isOnboarding -> { val b = appBar(screen); topBarView = b; shell.addView(b.apply {
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
-            })
+            }) }
         }
-        if (!isOnboarding && !isBrowser) shell.addView(bottomNav().apply {
+        if (!isOnboarding && !isBrowser) { val n = bottomNav(); navView = n; shell.addView(n.apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
-        })
+        }) }
+        // bar মেপে padding ঠিক করা: প্রথম মাপ/বড় বদলে একবার re-render (loop নয়)
+        topBarView?.post {
+            val h = topBarView.height
+            if (h > 0) {
+                if (isBrowser) {
+                    if (kotlin.math.abs(h - measuredBrowserBarPx) > dp(2)) {
+                        measuredBrowserBarPx = h; render()
+                    }
+                } else {
+                    val changed = kotlin.math.abs(h - measuredAppBarPx) > dp(2)
+                    measuredAppBarPx = h
+                    pullLayout?.topInsetPx = h
+                    if (changed) render()
+                }
+            }
+        }
+        navView?.post {
+            val h = navView.height
+            if (h > 0 && kotlin.math.abs(h - measuredNavPx) > dp(2)) {
+                measuredNavPx = h; render()
+            }
+        }
+        if (isOnboarding) {
+            // মূল কাজ নিচে, বুড়ো আঙুলের নাগালে — লম্বা তালিকা scroll করে বোতাম খুঁজতে নয়
+            val bar = u.hbox().apply {
+                background = u.glassBackground(topBar = false)
+                u.applySoftShadow(this, 4f)
+                setPadding(dp(Space.lg) + insetLeft, dp(Space.md), dp(Space.lg) + insetRight,
+                    dp(Space.md) + insetBottom)
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+            }
+            if (onboardStep > 0) bar.addView(u.outlinedButton("আগের ধাপ", "back") {
+                onboardStep--; render(forward = false)
+            }.apply { layoutParams = u.lp(end = Space.sm) })
+            bar.addView(u.textButton("এড়িয়ে যান") { finishOnboarding() })
+            bar.addView(View(this).apply { layoutParams = u.lp(w = 0, weight = 1f) })
+            bar.addView(u.filledButton(
+                when (onboardStep) { 0 -> "পরের ধাপ"; 1 -> "পরের ধাপ"; else -> "শুরু করুন" },
+                if (onboardStep < 2) "chevron" else null
+            ) {
+                if (onboardStep < 2) { onboardStep++; render(forward = true) } else finishOnboarding()
+            })
+            shell.addView(bar)
+        }
         root.addView(shell, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -652,11 +1011,11 @@ class MainActivity : Activity() {
                 setPadding(dp(Space.lg), dp(Space.sm), dp(Space.lg), dp(Space.sm))
                 minimumHeight = dp(48)
                 isClickable = true; isFocusable = true
-                contentDescription = "নতুন খবর দেখুন"
+                u.markButton(this, "নতুন খবর দেখুন")
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                ).apply { topMargin = dp(76) }
+                ).apply { topMargin = (if (measuredAppBarPx > 0) measuredAppBarPx else dp(64) + insetTop) + dp(Space.md) }
                 setOnClickListener { applyPendingFeed() }
             }
             pill.addView(u.icon("refresh", t.onPrimary, 18).apply {
@@ -680,7 +1039,19 @@ class MainActivity : Activity() {
             content.translationX = dp(if (forward) 28 else -28).toFloat()
             content.animate().alpha(1f).translationX(0f).setDuration(220).start()
         }
+        if (searchFocusPending && screen is Screen.Search) {
+            searchFocusPending = false
+            root.post {
+                root.findViewWithTag<View>("searchInput")?.let { input ->
+                    input.requestFocus()
+                    val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                        as android.view.inputmethod.InputMethodManager
+                    imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
         pendingSnackbar?.let { pendingSnackbar = null; showSnackbar(it) }
+        saveUiState()
     }
 
     /** Scroll-এ header সংকোচন: subtitle মিলিয়ে যায়, logo ছোট হয়, bar পাতলা হয়। */
@@ -724,8 +1095,10 @@ class MainActivity : Activity() {
             minimumHeight = dp(48)
             layoutParams = u.lp(bottom = Space.md)
         }
-        row.addView(u.accentDot(if (isLiveFeed) t.tertiary else t.secondary))
-        row.addView(u.bodySmall(feedStatusText()).apply { layoutParams = u.lp(w = 0, weight = 1f) })
+        row.addView(u.accentDot(refreshDotColor(Api.refreshStatus)).apply { tag = "feedStatusDot" })
+        row.addView(u.bodySmall(feedStatusText()).apply {
+            tag = "feedStatusText"; layoutParams = u.lp(w = 0, weight = 1f)
+        })
         row.addView(u.textButton("হালনাগাদ", "refresh") { refreshFromApi(mode = RefreshMode.MANUAL) })
         return row
     }
@@ -737,8 +1110,8 @@ class MainActivity : Activity() {
             u.applySoftShadow(this, 3f)
         }
         val bar = u.hbox().apply {
-            setPadding(dp(Space.sm), dp(Space.sm), dp(Space.sm), dp(Space.sm))
-            minimumHeight = dp(64)
+            setPadding(dp(Space.sm) + insetLeft, dp(Space.sm) + insetTop, dp(Space.sm) + insetRight, dp(Space.sm))
+            minimumHeight = dp(64) + insetTop
         }
         val showBack = stack.size > 1
         bar.addView(u.iconButton(if (showBack) "back" else "menu", t.onSurface, null,
@@ -747,28 +1120,49 @@ class MainActivity : Activity() {
         })
         val logoBox = u.hbox().apply {
             layoutParams = u.lp(w = 0, weight = 1f)
-            setPadding(dp(Space.sm), 0, 0, 0)
+            minimumHeight = dp(48)
+            setPadding(dp(Space.sm), 0, dp(Space.sm), 0)
             background = u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
             isClickable = true; isFocusable = true
-            setOnClickListener { goTab("home") }
+            u.markButton(this, "খবরপাতা — হোমে যান")
+            setOnClickListener { if (stack.size == 1 && stack.firstOrNull() is Screen.Tab) {
+                if (currentTab == "home") currentScroll?.smoothScrollTo(0, 0) else goTab("home")
+            } else goTab("home") }
         }
         val logo = u.logoMark(40)
         appBarLogo = logo
         logoBox.addView(logo)
-        val titles = u.vbox().apply { setPadding(dp(Space.md), 0, 0, 0) }
-        titles.addView(u.titleLarge("খবরপাতা"))
-        val subtitle = u.bodySmall(screenSubtitle(screen))
+        val titles = u.vbox().apply {
+            setPadding(dp(Space.md), 0, 0, 0)
+            layoutParams = u.lp(w = 0, weight = 1f)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        titles.addView(u.titleLarge("খবরপাতা").apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        val subtitle = u.bodySmall(screenSubtitle(screen)).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         appBarSubtitle = subtitle
         titles.addView(subtitle)
         logoBox.addView(titles)
         bar.addView(logoBox)
         bar.addView(u.iconButton("refresh", t.onSurfaceVariant, null, "খবর হালনাগাদ করুন") { refreshFromApi(mode = RefreshMode.MANUAL) })
         bar.addView(u.iconButton(
-            when (prefs.theme) { "dark" -> "sun"; "sepia" -> "contrast"; else -> "moon" },
+            when (effectiveTheme) { "dark" -> "sun"; "sepia" -> "contrast"; else -> "moon" },
             t.onSurfaceVariant, null, "থিম বাছাই করুন"
         ) { themeSheet() })
-        bar.addView(u.iconButton("search", t.onSurfaceVariant, null, "খুঁজুন") {
-            if (screen !is Screen.Search) go(Screen.Search)
+        // খোঁজার পাতায় থাকলে আইকন চাপে লেখার ঘরে focus (মৃত বোতাম নয়)
+        bar.addView(u.iconButton("search", t.onSurfaceVariant, null,
+            if (screen is Screen.Search) "খোঁজার ঘরে যান" else "খুঁজুন") {
+            if (screen is Screen.Search) {
+                root.findViewWithTag<View>("searchInput")?.let { input ->
+                    input.requestFocus()
+                    val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                        as android.view.inputmethod.InputMethodManager
+                    imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            } else { searchFocusPending = true; go(Screen.Search) }
         })
         appBarInner = bar
         wrap.addView(bar)
@@ -785,9 +1179,9 @@ class MainActivity : Activity() {
         is Screen.Compare -> "একই খবর, সব পত্রিকা"
         is Screen.Search -> "খুঁজুন"
         is Screen.ListPage -> screen.title
-        is Screen.SourcesManage -> "পত্রিকা follow / block"
-        is Screen.KeywordsManage -> "Keyword block"
-        is Screen.About -> "অ্যাপ সম্পর্কে ও privacy"
+        is Screen.SourcesManage -> "পত্রিকা অনুসরণ / বন্ধ"
+        is Screen.KeywordsManage -> "শব্দ বন্ধ করা"
+        is Screen.About -> "অ্যাপ সম্পর্কে ও গোপনীয়তা"
         else -> "খবরপাতা"
     }
 
@@ -797,7 +1191,9 @@ class MainActivity : Activity() {
             background = u.glassBackground(topBar = false)
             u.applySoftShadow(this, 4f)
         }
-        val nav = u.hbox().apply { setPadding(dp(Space.sm), dp(Space.sm), dp(Space.sm), dp(Space.md)) }
+        val nav = u.hbox().apply {
+            setPadding(dp(Space.sm) + insetLeft, dp(Space.sm), dp(Space.sm) + insetRight, dp(Space.md) + insetBottom)
+        }
         val tabs = listOf(
             Triple("home", "home", "হোম"), Triple("latest", "clock", "সর্বশেষ"),
             Triple("cats", "grid", "বিভাগ"), Triple("saved", "bookmark", "সংরক্ষিত"),
@@ -812,7 +1208,7 @@ class MainActivity : Activity() {
                 layoutParams = u.lp(w = 0, weight = 1f)
                 background = u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
                 isClickable = true; isFocusable = true
-                contentDescription = label
+                u.markButton(this, label + " পাতা", on)
                 u.addPressFeedback(this)
                 setOnClickListener { goTab(name) }
             }
@@ -827,6 +1223,8 @@ class MainActivity : Activity() {
             tab.addView(indicator)
             tab.addView(u.labelMedium(label, if (on) t.onSurface else t.onSurfaceVariant).apply {
                 gravity = Gravity.CENTER
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 layoutParams = u.lp(top = 2)
             })
             nav.addView(tab)
@@ -845,10 +1243,11 @@ class MainActivity : Activity() {
             setOnClickListener { drawerOpen = false; render() }
         }
         wrap.addView(scrim)
+        val panelW = minOf(dp(312), (resources.displayMetrics.widthPixels * 0.85f).toInt())
         val panel = ScrollView(this).apply {
             setBackgroundColor(t.surface)
             elevation = u.dpF(8f)
-            layoutParams = FrameLayout.LayoutParams(dp(312), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
+            layoutParams = FrameLayout.LayoutParams(panelW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
         }
         val col = u.vbox()
         // header: primaryContainer
@@ -857,17 +1256,17 @@ class MainActivity : Activity() {
                 android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
                 intArrayOf(blendColor(t.primaryContainer, t.surface, 0.35f), t.primaryContainer)
             )
-            setPadding(dp(Space.xl), dp(Space.xxl), dp(Space.xl), dp(Space.xl))
+            setPadding(dp(Space.xl) + insetLeft, dp(Space.xxl) + insetTop, dp(Space.xl), dp(Space.xl))
         }
         header.addView(u.logoMark(48))
         header.addView(u.titleLarge("খবরপাতা", t.onPrimaryContainer).apply { layoutParams = u.lp(top = Space.md) })
         header.addView(u.bodyMedium(
-            if (prefs.userName.isNotEmpty()) prefs.userName else "Guest হিসেবে পড়ছো",
+            if (prefs.userName.isNotEmpty()) prefs.userName else "অতিথি হিসেবে পড়ছেন",
             t.onPrimaryContainer
         ))
         col.addView(header)
 
-        val body = u.vbox().apply { setPadding(dp(Space.md), dp(Space.md), dp(Space.md), dp(Space.xxl)) }
+        val body = u.vbox().apply { setPadding(dp(Space.md) + insetLeft, dp(Space.md), dp(Space.md), dp(Space.xxl) + insetBottom) }
         fun item(icon: String, label: String, selected: Boolean = false, action: () -> Unit) {
             val row = u.hbox().apply {
                 minimumHeight = dp(52)
@@ -875,12 +1274,16 @@ class MainActivity : Activity() {
                 background = if (selected) u.rippleBg(t.primaryContainer, Shape.full, t.primary)
                              else u.rippleBg(Color.TRANSPARENT, Shape.full, t.primary)
                 isClickable = true; isFocusable = true
+                u.markButton(this, label, selected)
                 setOnClickListener { drawerOpen = false; action() }
             }
             row.addView(u.icon(icon, if (selected) t.onPrimaryContainer else t.onSurfaceVariant, 24).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(Space.lg) }
             })
-            row.addView(u.labelLarge(label, if (selected) t.onPrimaryContainer else t.onSurface))
+            row.addView(u.labelLarge(label, if (selected) t.onPrimaryContainer else t.onSurface).apply {
+                maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
             body.addView(row)
         }
         fun groupHead(label: String) {
@@ -898,19 +1301,21 @@ class MainActivity : Activity() {
         else prefs.followDistricts.toList().forEach { d -> item("location", d) { go(Screen.ListPage(d + " জেলার খবর", "district", d)) } }
         item("grid", "সব জেলা দেখুন") { goTab("cats") }
         groupHead("পত্রিকা")
-        feed.sources.filter { it.enabled }.forEach { s ->
-            item("newspaper", s.name) { go(Screen.ListPage(s.name, "source", s.id)) }
+        feed.sources.forEach { s ->
+            item("newspaper", s.name + if (s.enabled) "" else " (এখন নেই)") {
+                go(Screen.ListPage(s.name, "source", s.id))
+            }
         }
         groupHead("আরও")
-        item("plus", "পত্রিকা follow / block") { go(Screen.SourcesManage) }
-        item("key", "Keyword block") { go(Screen.KeywordsManage) }
+        item("plus", "পত্রিকা অনুসরণ / বন্ধ") { go(Screen.SourcesManage) }
+        item("key", "শব্দ বন্ধ করা") { go(Screen.KeywordsManage) }
         item("settings", "সেটিংস") { goTab("my") }
-        item("info", "অ্যাপ সম্পর্কে ও privacy") { go(Screen.About) }
+        item("info", "অ্যাপ সম্পর্কে ও গোপনীয়তা") { go(Screen.About) }
         col.addView(body)
         panel.addView(col)
         wrap.addView(panel)
         scrim.animate().alpha(1f).setDuration(200).start()
-        panel.translationX = -dp(312).toFloat()
+        panel.translationX = -panelW.toFloat()
         panel.animate().translationX(0f).setDuration(260).start()
         return wrap
     }
@@ -947,53 +1352,35 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.sm)
         })
         box.addView(center)
+        box.contentDescription = "ছবি: ${st.title} (${st.sourceName})"
         if (st.imageUrl.isNotEmpty()) loadImage(st.imageUrl, box)
         return box
     }
 
     /**
      * ছবি শুধু সেটিংসে "ছবি দেখান" চালু থাকলেই এখানে আসে (default বন্ধ)।
-     * Memory cache (সর্বোচ্চ ২৪) + sampled decode — কম RAM ফোনে ভারী নয়।
+     * ImageCache (Api.kt): memory+disk cache, stream decode, আকার সীমা (audit ২৭)।
      */
     fun loadImage(url: String, box: FrameLayout) {
-        synchronized(imageCache) { imageCache[url] }?.let { bmp ->
-            box.addView(ImageView(this).apply {
-                setImageBitmap(bmp); scaleType = ImageView.ScaleType.CENTER_CROP
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            })
-            return
-        }
-        thread {
-            try {
-                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 15000; conn.readTimeout = 20000
-                val bytes = conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > 1080) sample *= 2
-                val bmp = android.graphics.BitmapFactory.decodeByteArray(
-                    bytes, 0, bytes.size,
-                    android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
-                if (bmp != null) {
-                    synchronized(imageCache) { imageCache[url] = bmp }
-                    runOnUiThread {
-                        if (box.parent == null && box.childCount == 0) return@runOnUiThread
-                        val iv = ImageView(this).apply {
-                            setImageBitmap(bmp); scaleType = ImageView.ScaleType.CENTER_CROP
-                            layoutParams = FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                        }
-                        box.addView(iv)
-                        if (ui.animationsEnabled) {
-                            iv.alpha = 0f
-                            iv.animate().alpha(1f).setDuration(260).start()
-                        }
-                    }
+        ImageCache.load(this, url, maxWidthPx = dp(720)) { bmp ->
+            // cache-এ থাকলে callback সঙ্গে সঙ্গে আসে, তখন box এখনো পর্দায়
+            // বসেনি — তাই parent-পরীক্ষা নয়; পুরোনো box-এ যোগ হলেও ক্ষতি নেই।
+            if (bmp != null && box.findViewWithTag<View>("newsImage") == null) {
+                val iv = ImageView(this).apply {
+                    tag = "newsImage"
+                    setImageBitmap(bmp); scaleType = ImageView.ScaleType.CENTER_CROP
+                    contentDescription = "খবরের ছবি"
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 }
-            } catch (e: Exception) { /* placeholder থাকে */ }
+                box.addView(iv)
+                // cache থেকে সঙ্গে সঙ্গে এলে box পর্দায় বসেনি — তখন fade নয়
+                // (detached view-তে animation না চললে ছবি অদৃশ্য থেকে যেত)
+                if (ui.animationsEnabled && box.isAttachedToWindow) {
+                    iv.alpha = 0f
+                    iv.animate().alpha(1f).setDuration(260).start()
+                }
+            }
         }
     }
 
@@ -1003,20 +1390,27 @@ class MainActivity : Activity() {
         return u.iconButton(
             if (saved) "bookmarkFilled" else "bookmark",
             if (saved) t.primary else t.onSurfaceVariant, null,
-            if (saved) "সংরক্ষণ থেকে সরান" else "সংরক্ষণ করুন"
+            if (saved) "সংরক্ষণ থেকে সরান" else "সংরক্ষণ করুন", selected = saved
         ) {
             val added = prefs.toggleBookmark(st.id)
             render()
-            snackbar(if (added) "সংরক্ষিত হয়েছে" else "সংরক্ষণ থেকে সরানো হয়েছে")
+            snackbar(if (added) "সংরক্ষিত হয়েছে" else "সংরক্ষণ থেকে সরানো হয়েছে", "ফিরিয়ে আনুন") {
+                prefs.toggleBookmark(st.id); render()
+            }
         }
     }
 
     fun storyMeta(st: Story): LinearLayout {
         val u = ui
         val meta = u.hbox().apply { layoutParams = u.lp(top = Space.md) }
-        meta.addView(u.sourceChip(st.sourceName, st.sourceId))
-        meta.addView(u.bodySmall(formatTime(st.publishedAt)).apply {
-            layoutParams = u.lp(w = 0, weight = 1f)
+        meta.addView(u.sourceChip(st.sourceName, st.sourceId).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(Space.sm) }
+        })
+        meta.addView(u.bodySmall(relativeTime(st.publishedAt)).apply {
+            layoutParams = u.lp(w = 0, weight = 1f); maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         })
         meta.addView(bookmarkButton(st))
         return meta
@@ -1030,7 +1424,7 @@ class MainActivity : Activity() {
         if (st.district.isNotEmpty()) {
             row.addView(u.bodySmall(" · " + st.district))
         }
-        if (st.own) row.addView(u.infoChip("নিজের প্রকাশনা", t.tertiaryContainer, t.tertiary).apply {
+        if (st.own) row.addView(u.infoChip("নিজের প্রকাশনা", t.tertiaryContainer, t.onTertiaryContainer).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginStart = dp(Space.sm) }
@@ -1041,7 +1435,10 @@ class MainActivity : Activity() {
     fun storyCard(st: Story, showWhy: Boolean = false, filled: Boolean = false): LinearLayout {
         val u = ui
         val card = (if (filled) u.filledCard { openArticle(st.id) } else u.outlinedCard { openArticle(st.id) })
-            .apply { layoutParams = u.lp(bottom = Space.md) }
+            .apply {
+                layoutParams = u.lp(bottom = Space.md)
+                u.markButton(this, "${st.title} — ${st.sourceName}, ${relativeTime(st.publishedAt)}")
+            }
         // ছবি শুধু চালু থাকলে ও URL থাকলে; নইলে typographic কার্ডই premium রূপ
         if (prefs.imagesOn && st.imageUrl.isNotEmpty()) card.addView(imageBox(st, 150))
         card.addView(storyKicker(st))
@@ -1049,7 +1446,8 @@ class MainActivity : Activity() {
         val summary = st.summary.ifBlank { st.autoSummary?.text ?: "" }
         if (summary.isNotEmpty()) {
             card.addView(u.bodyMedium(summary, t.onSurfaceVariant).apply {
-                maxLines = 2; layoutParams = u.lp(top = Space.sm)
+                maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = u.lp(top = Space.sm)
             })
         }
         card.addView(u.divider().apply { layoutParams = u.lp(top = Space.md) })
@@ -1060,7 +1458,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
             })
             why.addView(u.bodySmall(
-                "কেন দেখছি: " + NewsLogic.whyShown(st, prefs.followTopics, prefs.followDistricts, prefs.followSources)
+                "কেন দেখছেন: " + NewsLogic.whyShown(st, prefs.followTopics, prefs.followDistricts, prefs.followSources)
             ))
             card.addView(why)
         }
@@ -1075,20 +1473,22 @@ class MainActivity : Activity() {
                 blendColor(t.primaryContainer, t.surface, 0.25f), Shape.lg, t.outlineVariant, t.primary)
             u.applySoftShadow(this, 3f)
             isClickable = true; isFocusable = true
+            u.markButton(this, "প্রধান খবর: ${st.title} — ${st.sourceName}, ${relativeTime(st.publishedAt)}")
             layoutParams = u.lp(bottom = Space.md)
             setOnClickListener { openArticle(st.id) }
             u.addPressFeedback(this)
         }
         if (prefs.imagesOn && st.imageUrl.isNotEmpty()) card.addView(imageBox(st, 210))
         val kicker = u.hbox().apply { layoutParams = u.lp(bottom = Space.md) }
-        kicker.addView(u.infoChip("প্রধান খবর", t.secondary, if (prefs.theme == "dark") t.onSecondaryContainer else Color.WHITE))
+        kicker.addView(u.infoChip("প্রধান খবর", t.secondary, t.onSecondary))
         if (st.category.isNotEmpty()) kicker.addView(u.categoryLabel(st.category, u.sourceAccent(st.sourceId)))
         card.addView(kicker)
         card.addView(u.text(st.title, 25f, t.onSurface, android.graphics.Typeface.BOLD, 1.38f))
         val summary = st.summary.ifBlank { st.autoSummary?.text ?: "" }
         if (summary.isNotEmpty()) {
             card.addView(u.bodyLarge(summary, t.onSurfaceVariant).apply {
-                maxLines = 3; layoutParams = u.lp(top = Space.md)
+                maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = u.lp(top = Space.md)
             })
         }
         card.addView(u.divider().apply { layoutParams = u.lp(top = Space.lg) })
@@ -1096,7 +1496,7 @@ class MainActivity : Activity() {
         return card
     }
 
-    /** নম্বরসহ typographic সারি (সম্পাদকের বাছাই / সবচেয়ে আলোচিত) */
+    /** নম্বরসহ typographic সারি (আলোচিত খবর) */
     fun rankedRow(rank: Int, st: Story, last: Boolean): LinearLayout {
         val u = ui
         val wrap = u.vbox()
@@ -1105,6 +1505,7 @@ class MainActivity : Activity() {
             setPadding(dp(Space.sm), dp(Space.md), dp(Space.sm), dp(Space.md))
             background = u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
             isClickable = true; isFocusable = true
+            u.markButton(this, "${bnNum(rank)} নম্বর: ${st.title} — ${st.sourceName}")
             setOnClickListener { openArticle(st.id) }
             u.addPressFeedback(this)
         }
@@ -1114,8 +1515,8 @@ class MainActivity : Activity() {
                 .apply { marginEnd = dp(Space.md) }
         })
         val texts = u.vbox().apply { layoutParams = u.lp(w = 0, weight = 1f) }
-        texts.addView(u.titleSmall(st.title).apply { maxLines = 2 })
-        texts.addView(u.bodySmall("${st.sourceName} · ${formatTime(st.publishedAt)}")
+        texts.addView(u.titleSmall(st.title).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+        texts.addView(u.bodySmall("${st.sourceName} · ${relativeTime(st.publishedAt)}")
             .apply { layoutParams = u.lp(top = 2) })
         row.addView(texts)
         row.addView(bookmarkButton(st))
@@ -1130,6 +1531,8 @@ class MainActivity : Activity() {
         items.forEach { row.addView(u.filterChip(it, selected(it)) { onClick(it) }) }
         return HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
             addView(row)
         }
     }
@@ -1190,17 +1593,21 @@ class MainActivity : Activity() {
         val col = ui.vbox().apply {
             setPadding(dp(Space.xxl), dp(Space.xxxl), dp(Space.xxl), dp(Space.xxl))
         }
-        col.addView(u.logoMark(64))
+        // ওপরে এড়িয়ে যাওয়ার পথ সব ধাপে — বাছাই বাধ্যতামূলক নয়
+        val topRow = u.hbox()
+        topRow.addView(u.logoMark(56))
+        topRow.addView(View(this).apply { layoutParams = u.lp(w = 0, weight = 1f) })
+        col.addView(topRow)
         col.addView(u.headlineLarge("খবরপাতা").apply { layoutParams = u.lp(top = Space.lg) })
-        col.addView(u.bodyLarge("সব গুরুত্বপূর্ণ বাংলা খবর, তোমার জেলা আর পছন্দ অনুযায়ী সাজানো।", t.onSurfaceVariant)
+        col.addView(u.bodyLarge("সব গুরুত্বপূর্ণ বাংলা খবর, আপনার জেলা আর পছন্দ অনুযায়ী সাজানো।", t.onSurfaceVariant)
             .apply { layoutParams = u.lp(top = Space.sm, bottom = Space.xxl) })
 
-        // অগ্রগতি: ৩ ধাপের segment
         val progress = u.hbox().apply { layoutParams = u.lp(bottom = Space.lg) }
         for (i in 0..2) {
             progress.addView(View(this).apply {
                 background = u.shape(if (i <= onboardStep) t.primary else t.surfaceContainerHigh, Shape.full)
                 layoutParams = LinearLayout.LayoutParams(0, dp(6), 1f).apply { marginEnd = dp(Space.sm) }
+                contentDescription = "ধাপ ${bnNum(i + 1)}" + if (i == onboardStep) " (চলমান)" else ""
             })
         }
         col.addView(progress)
@@ -1208,53 +1615,91 @@ class MainActivity : Activity() {
 
         when (onboardStep) {
             0 -> {
-                col.addView(u.headlineMedium("তোমার জেলা বাছাই করো").apply { layoutParams = u.lp(top = Space.sm) })
-                col.addView(u.bodyMedium("এক বা একাধিক জেলা follow করা যাবে। পরে বদলানো যাবে।", t.onSurfaceVariant)
-                    .apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
-                col.addView(chipFlow(DISTRICTS64, { it in tmpDistricts }) {
-                    if (it in tmpDistricts) tmpDistricts.remove(it) else tmpDistricts.add(it); render()
-                })
-                col.addView(u.filledButton("পরের ধাপ", "chevron") { onboardStep = 1; render(forward = true) }
+                col.addView(u.headlineMedium("আপনার জেলা বাছাই করুন").apply { layoutParams = u.lp(top = Space.sm) })
+                col.addView(u.bodyMedium("এক বা একাধিক জেলা অনুসরণ করা যাবে। পরে যেকোনো সময় বদলানো যাবে।", t.onSurfaceVariant)
+                    .apply { layoutParams = u.lp(top = Space.sm, bottom = Space.md) })
+                if (tmpDistricts.isNotEmpty()) col.addView(u.labelMedium(
+                    "বাছাই করা: ${tmpDistricts.joinToString(", ")}", t.primary)
+                    .apply { layoutParams = u.lp(bottom = Space.md) })
+                // ৬৪ জেলায় খোঁজা — scroll করে খুঁজতে হবে না
+                val districtBox = u.vbox()
+                fun fillDistricts() {
+                    districtBox.removeAllViews()
+                    val q = onboardDistrictQuery.trim()
+                    val list = if (q.isEmpty()) DISTRICTS64 else DISTRICTS64.filter { it.contains(q) }
+                    if (list.isEmpty()) districtBox.addView(u.emptyState("search",
+                        "এই নামে জেলা নেই", "বানান দেখে আবার লিখুন।"))
+                    else districtBox.addView(chipFlow(list, { it in tmpDistricts }) { d ->
+                        if (d in tmpDistricts) tmpDistricts.remove(d) else tmpDistricts.add(d); render()
+                    })
+                }
+                col.addView(searchBar("জেলার নাম লিখুন", onboardDistrictQuery) { q ->
+                    onboardDistrictQuery = q; fillDistricts()
+                }.apply { layoutParams = u.lp(bottom = Space.md) })
+                col.addView(districtBox)
+                fillDistricts()
+                col.addView(u.bodySmall(
+                    if (tmpDistricts.isEmpty()) "জেলা না বাছলেও এগিয়ে যাওয়া যাবে — নিচের বোতামে চাপ দিন।"
+                    else "বাছাই শেষ হলে নিচের ‘পরের ধাপ’ বোতামে চাপ দিন।")
                     .apply { layoutParams = u.lp(top = Space.lg) })
             }
             1 -> {
-                col.addView(u.headlineMedium("কোন বিষয়ে আগ্রহ?").apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
+                col.addView(u.headlineMedium("কোন বিষয়ে আগ্রহ?").apply { layoutParams = u.lp(top = Space.sm) })
+                col.addView(u.bodyMedium("পছন্দের বিষয়ের খবর হোমে আগে আসবে। পরে বদলানো যাবে।", t.onSurfaceVariant)
+                    .apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
                 col.addView(chipFlow(CATEGORIES, { it in tmpTopics }) {
                     if (it in tmpTopics) tmpTopics.remove(it) else tmpTopics.add(it); render()
                 })
-                col.addView(u.filledButton("পরের ধাপ", "chevron") { onboardStep = 2; render(forward = true) }
+                col.addView(u.bodySmall("বাছাই শেষ হলে নিচের ‘পরের ধাপ’ বোতামে চাপ দিন।")
                     .apply { layoutParams = u.lp(top = Space.lg) })
-                col.addView(u.textButton("আগের ধাপ", "back") { onboardStep = 0; render(forward = false) })
             }
             else -> {
-                col.addView(u.headlineMedium("পছন্দের পত্রিকা").apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
-                feed.sources.filter { it.enabled }.forEach { s ->
-                    val on = s.id in tmpSources
+                col.addView(u.headlineMedium("পছন্দের পত্রিকা").apply { layoutParams = u.lp(top = Space.sm) })
+                col.addView(u.bodyMedium("অনুসরণ করা পত্রিকার খবর আগে আসবে। পরে বদলানো যাবে।", t.onSurfaceVariant)
+                    .apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
+                feed.sources.forEach { src ->
+                    val on = src.id in tmpSources
+                    val dead = sourceIsDead(src)
                     val row = u.hbox().apply {
-                        minimumHeight = dp(60)
+                        minimumHeight = dp(64)
                         setPadding(dp(Space.lg), dp(Space.md), dp(Space.lg), dp(Space.md))
                         background = if (on) u.rippleBg(t.primaryContainer, Shape.lg, t.primary)
                                      else u.rippleBg(t.surface, Shape.lg, t.primary, t.outlineVariant)
                         isClickable = true; isFocusable = true
+                        alpha = if (dead && !on) 0.75f else 1f
+                        u.markButton(this, src.name + " — " + sourceStatusText(src) +
+                            if (on) ", অনুসরণ করা হচ্ছে" else "", on)
                         layoutParams = u.lp(bottom = Space.sm)
                         setOnClickListener {
-                            if (s.id in tmpSources) tmpSources.remove(s.id) else tmpSources.add(s.id); render()
+                            if (dead && src.id !in tmpSources) {
+                                snackbar("${src.name}: ${sourceStatusText(src)} — খবর এলে অনুসরণ করা যাবে")
+                            } else {
+                                if (src.id in tmpSources) tmpSources.remove(src.id) else tmpSources.add(src.id)
+                                render()
+                            }
                         }
                     }
-                    row.addView(u.text(s.name.take(1), Type.titleMedium, t.onPrimary, android.graphics.Typeface.BOLD).apply {
+                    row.addView(u.text(u.initialOf(src.name), Type.titleMedium, t.onPrimary, android.graphics.Typeface.BOLD).apply {
                         gravity = Gravity.CENTER
-                        background = u.circle(u.sourceAccent(s.id))
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16f)
+                        background = u.circle(u.sourceAccent(src.id))
                         layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(Space.md) }
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     })
-                    row.addView(u.titleSmall(s.name).apply { layoutParams = u.lp(w = 0, weight = 1f) })
+                    val texts = u.vbox().apply { layoutParams = u.lp(w = 0, weight = 1f) }
+                    texts.addView(u.titleSmall(src.name))
+                    texts.addView(u.bodySmall(sourceStatusText(src),
+                        if (dead) t.error else t.onSurfaceVariant))
+                    row.addView(texts)
                     if (on) row.addView(u.icon("check", t.onPrimaryContainer, 24))
-                    else row.addView(u.icon("plus", t.onSurfaceVariant, 24))
+                    else if (!dead) row.addView(u.icon("plus", t.onSurfaceVariant, 24))
                     col.addView(row)
                 }
-                col.addView(u.filledButton("শুরু করো") { finishOnboarding() }.apply { layoutParams = u.lp(top = Space.lg) })
-                col.addView(u.tonalButton("Google দিয়ে login", "person") { googleLogin() }.apply { layoutParams = u.lp(top = Space.sm) })
-                col.addView(u.textButton("Guest হিসেবে এগিয়ে যাও") { finishOnboarding() })
-                col.addView(u.bodySmall("Login ছাড়াই সব মূল সুবিধা চলবে। Google login করলে নাম ও email প্রোফাইলে থাকবে।").apply {
+                col.addView(googleLoginButton(filled = false)
+                    .apply { layoutParams = u.lp(top = Space.lg) })
+                col.addView(u.bodySmall("অতিথি হিসেবে শুরু করতে নিচের ‘শুরু করুন’ বোতামে চাপ দিন।")
+                    .apply { gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.sm) })
+                col.addView(u.bodySmall("প্রবেশ ছাড়াই সব মূল সুবিধা চলবে। Google দিয়ে প্রবেশ করলে নাম ও ইমেইল প্রোফাইলে থাকবে।").apply {
                     gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.sm)
                 })
             }
@@ -1267,11 +1712,26 @@ class MainActivity : Activity() {
         prefs.followTopics = tmpTopics.toMutableSet()
         prefs.followSources = tmpSources.toMutableSet()
         prefs.onboarded = true
+        onboardDistrictQuery = ""
         goTab("home")
-        snackbar("স্বাগতম! তোমার পছন্দ অনুযায়ী খবর সাজানো হয়েছে")
+        snackbar("স্বাগতম! আপনার পছন্দ অনুযায়ী খবর সাজানো হয়েছে")
+    }
+
+    /** Login বোতাম: চলমান থাকলে নিষ্ক্রিয় + "প্রবেশ চলছে…" (audit ২৪)। */
+    fun googleLoginButton(filled: Boolean): LinearLayout {
+        val busy = auth.isSignInInFlight()
+        val label = if (busy) "প্রবেশ চলছে…" else "Google দিয়ে প্রবেশ করুন"
+        val btn = if (filled) ui.filledButton(label, "person") { googleLogin() }
+                  else ui.tonalButton(label, "person") { googleLogin() }
+        if (busy) btn.apply {
+            isEnabled = false; isClickable = false; alpha = 0.55f
+            contentDescription = "প্রবেশ চলছে, একটু অপেক্ষা করুন"
+        }
+        return btn
     }
 
     fun googleLogin() {
+        if (auth.isSignInInFlight()) { snackbar("প্রবেশ চলছে… একটু অপেক্ষা করুন"); return }
         auth.signIn(this) { user, error ->
             if (user != null) {
                 prefs.userName = user.name
@@ -1279,15 +1739,57 @@ class MainActivity : Activity() {
                 prefs.firebaseUid = user.firebaseUid
                 if (!prefs.onboarded) finishOnboarding() else render()
                 snackbar("স্বাগতম, ${user.name}")
-            } else showInfoDialog("Google login", error ?: "Login করা যায়নি।", "ঠিক আছে") {}
+            } else {
+                render() // বোতাম আবার সক্রিয়
+                showInfoDialog("Google দিয়ে প্রবেশ", error ?: "প্রবেশ করা যায়নি।", "ঠিক আছে") {}
+            }
+        }
+        // signIn সত্যিই শুরু হলে loading অবস্থা দেখানো; সঙ্গে সঙ্গে ব্যর্থ হলে
+        // callback-এর dialog-ই থাকবে (render তা মুছে দেবে না)
+        if (auth.isSignInInFlight()) render()
+    }
+
+    /** Logout-এর দুই বিকল্প (audit ২৪): শুধু বের হওয়া, অথবা তথ্যসহ মোছা। */
+    fun logoutSheet() {
+        val u = ui
+        val col = u.vbox()
+        col.addView(u.bodyMedium(
+            "শুধু বের হয়ে গেলে অনুসরণ, সংরক্ষিত খবর ও ইতিহাস এই ফোনে থেকে যাবে। " +
+                "অন্য কেউ এই ফোন ব্যবহার করলে তথ্যসহ মুছে বের হয়ে যান।",
+            t.onSurfaceVariant))
+        col.addView(u.filledButton("শুধু বের হয়ে যান", "logout") {
+            closeSheet(); doLogout(clearData = false)
+        }.apply { layoutParams = u.lp(top = Space.lg) })
+        col.addView(u.outlinedButton("তথ্যসহ মুছে বের হয়ে যান", "close") {
+            closeSheet(); doLogout(clearData = true)
+        }.apply { layoutParams = u.lp(top = Space.sm) })
+        col.addView(u.textButton("বাতিল") { closeSheet() })
+        showSheet("বের হয়ে যান", col)
+    }
+
+    fun doLogout(clearData: Boolean) {
+        // স্থানীয় পরিচয়/তথ্য সঙ্গে সঙ্গে মোছে; Google sign-out পেছনে শেষ হয়
+        auth.logout(prefs, clearData) { }
+        if (clearData) {
+            tmpDistricts.clear(); tmpTopics.clear(); tmpSources.clear()
+            latestCat = "সব"; latestSource = "সব"; searchQuery = ""; compareSort = "time"
+            scrollPositions.clear(); pendingFeed = null; pendingNewCount = 0
+            currentTab = "home"; drawerOpen = false; onboardStep = 0
+            destroyWebView()
+            stack = mutableListOf(Screen.Onboarding)
+            render()
+            snackbar("তথ্যসহ মুছে বের হয়ে গেছেন")
+        } else {
+            render()
+            snackbar("বের হয়ে গেছেন")
         }
     }
 
     // ---------- Home ----------
     // প্রফেশনাল নিউজপেপার কাঠামো (v1.3.0, Easin-এর নির্দেশ):
-    // ব্রেকিং -> সর্বশেষ (সবার উপরে) -> একই খবর slider -> তোমার জন্য (সব
+    // ব্রেকিং -> সর্বশেষ (সবার উপরে) -> একই খবর slider -> আপনার জন্য (সব
     // সাইট মিশিয়ে, নিজের সাইট আলাদা ব্লক নয়) -> জেলার খবর -> বিভাগভিত্তিক
-    // সেকশন -> পত্রিকা অনুযায়ী সারি -> সম্পাদকের বাছাই -> নিজের প্রকাশনার
+    // সেকশন -> পত্রিকা অনুযায়ী সারি -> আলোচিত খবর -> নিজের প্রকাশনার
     // বিজ্ঞাপন কার্ড (লেবেলসহ, একটিই)।
     fun homeView(): LinearLayout {
         val u = ui
@@ -1295,8 +1797,8 @@ class MainActivity : Activity() {
         val vis = visible()
         if (vis.isEmpty()) {
             col.addView(u.emptyState("newspaper", "দেখানোর মতো খবর নেই",
-                "Block করা source বা keyword-এর কারণে সব খবর লুকানো থাকতে পারে।",
-                "পত্রিকা follow / block") { go(Screen.SourcesManage) })
+                "বন্ধ করা পত্রিকা বা শব্দের কারণে সব খবর লুকানো থাকতে পারে, অথবা এখনো খবর আসেনি।",
+                "পত্রিকা অনুসরণ / বন্ধ") { go(Screen.SourcesManage) })
             return col
         }
         val shown = mutableSetOf<String>()
@@ -1317,19 +1819,25 @@ class MainActivity : Activity() {
         strip.addView(u.icon("zap", t.onSecondaryContainer, 22).apply {
             layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(Space.sm) }
         })
-        strip.addView(u.infoChip("ব্রেকিং", t.secondary, if (prefs.theme == "light" || prefs.theme == "sepia") Color.WHITE else t.onSecondaryContainer))
+        val isPinnedBreaking = breaking.id == feed.breakingId
+        val breakingFresh = System.currentTimeMillis() - breaking.epochMs in 0..(2 * 60 * 60 * 1000L)
+        strip.addView(u.infoChip(
+            if (isPinnedBreaking || breakingFresh) "ব্রেকিং" else "আলোচিত",
+            t.secondary, t.onSecondary))
         strip.addView(u.titleSmall(breaking.title, t.onSecondaryContainer).apply {
             maxLines = 2; layoutParams = u.lp(w = 0, weight = 1f)
         })
         strip.addView(u.icon("chevron", t.onSecondaryContainer, 22))
         u.addPressFeedback(strip)
+        u.markButton(strip, (if (isPinnedBreaking || breakingFresh) "ব্রেকিং: " else "আলোচিত খবর: ") + breaking.title)
         col.addView(strip)
+        shown += breaking.id
         col.addView(u.spacer(Space.md))
         col.addView(feedStatusRow())
 
         // ১) সর্বশেষ — সবার উপরে (প্রধান খবর hero + তাজা তালিকা)
         col.addView(u.sectionHead("সর্বশেষ", "সব দেখুন") { goTab("latest") })
-        val latest = vis.take(6)
+        val latest = vis.filter { it.id !in shown }.take(6)
         latest.forEachIndexed { idx, st ->
             col.addView(if (idx == 0) heroCard(st) else storyCard(st))
             shown += st.id
@@ -1343,10 +1851,13 @@ class MainActivity : Activity() {
         if (clusterItems.isNotEmpty()) {
             col.addView(u.sectionHead("একই খবরে একাধিক পত্রিকা"))
             col.addView(clusterSlider(clusterItems))
+            // slider-এ দেখানো খবর নিচের সেকশনে আবার নয় (পূর্ণ dedup)
+            clusterItems.forEach { (_, items) -> items.take(3).forEach { shown += it.id } }
         }
 
-        // ৩) তোমার জন্য — সব সাইট মিশিয়ে; নিজের পোস্ট সর্বোচ্চ একটি,
+        // ৩) আপনার জন্য — সব সাইট মিশিয়ে; নিজের পোস্ট সর্বোচ্চ একটি,
         //    সর্বশেষে দেখানো খবর আবার নয়।
+        // আপনার জন্য: অনুসরণের মিল + নতুনত্বের ক্ষয় (NewsLogic.forYou) — পুরোনো খবর টাটকার ওপরে নয়
         val forYou = NewsLogic.forYou(vis, prefs.followTopics, prefs.followDistricts, prefs.followSources)
             .filter { it.id !in shown }
         val forYouMixed = run {
@@ -1360,14 +1871,14 @@ class MainActivity : Activity() {
             out
         }
         if (forYouMixed.isNotEmpty()) {
-            col.addView(u.sectionHead("তোমার জন্য", "সব দেখুন") { goTab("latest") })
+            col.addView(u.sectionHead("আপনার জন্য", "সব দেখুন") { goTab("latest") })
             forYouMixed.forEach { st -> col.addView(storyCard(st, showWhy = true)); shown += st.id }
         }
 
         // ৪) জেলার খবর
         val myDistricts = prefs.followDistricts
         col.addView(u.sectionHead(
-            if (myDistricts.isEmpty()) "জেলার খবর" else "তোমার জেলার খবর",
+            if (myDistricts.isEmpty()) "জেলার খবর" else "আপনার জেলার খবর",
             "জেলা বাছাই"
         ) { goTab("cats") })
         if (myDistricts.isNotEmpty()) {
@@ -1376,10 +1887,11 @@ class MainActivity : Activity() {
             })
         }
         val districtNews = vis.filter {
-            it.district.isNotEmpty() && (myDistricts.isEmpty() || it.district in myDistricts)
+            it.id !in shown && it.district.isNotEmpty() &&
+                (myDistricts.isEmpty() || it.district in myDistricts)
         }
         if (districtNews.isEmpty()) col.addView(u.emptyState("location", "এই জেলার খবর এখনো আসেনি",
-            "নতুন খবর এলে এখানে দেখাবে। অন্য জেলা বাছাই করে দেখতে পারো।"))
+            "নতুন খবর এলে এখানে দেখাবে। অন্য জেলা বাছাই করে দেখতে পারেন।"))
         else districtNews.take(3).forEach { col.addView(storyCard(it)); shown += it.id }
 
         // ৫) বিভাগভিত্তিক সেকশন — যে বিভাগে খবর আছে, প্রধানগুলো আগে
@@ -1397,12 +1909,12 @@ class MainActivity : Activity() {
         }
 
         // ৬) পত্রিকা অনুযায়ী — সব connect করা সাইটের সারি (নিজেরসহ, একই সারিতে)
-        val activeSources = feed.sources.filter { s -> s.enabled && vis.any { it.sourceId == s.id } }
+        val activeSources = feed.sources
         if (activeSources.isNotEmpty()) {
             col.addView(u.sectionHead("পত্রিকা অনুযায়ী", "সব পত্রিকা") { go(Screen.SourcesManage) })
             val row = u.hbox()
             activeSources.forEach { s ->
-                val count = vis.count { it.sourceId == s.id }
+                val count = sourceItemCount(s) ?: vis.count { it.sourceId == s.id }
                 val cell = u.vbox().apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                     background = u.cardBackground(t.surface, Shape.lg, t.outlineVariant, t.primary)
@@ -1412,18 +1924,27 @@ class MainActivity : Activity() {
                     isClickable = true; isFocusable = true
                     layoutParams = LinearLayout.LayoutParams(dp(118), ViewGroup.LayoutParams.WRAP_CONTENT)
                         .apply { marginEnd = dp(Space.sm) }
+                    u.markButton(this, s.name + " — " + sourceStatusText(s))
                     setOnClickListener { go(Screen.ListPage(s.name, "source", s.id)) }
                 }
-                cell.addView(u.text(s.name.take(1), Type.titleMedium, Color.WHITE, android.graphics.Typeface.BOLD).apply {
+                cell.addView(u.text(u.initialOf(s.name), Type.titleMedium, t.onPrimary, android.graphics.Typeface.BOLD).apply {
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16f)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     gravity = Gravity.CENTER
                     background = u.circle(u.sourceAccent(s.id))
                     layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
                         gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(Space.sm)
                     }
                 })
-                cell.addView(u.titleSmall(s.name).apply { gravity = Gravity.CENTER; maxLines = 1 })
-                cell.addView(u.bodySmall(bnNum(count) + "টি খবর").apply { gravity = Gravity.CENTER })
-                if (s.type == "own") cell.addView(u.infoChip("নিজের প্রকাশনা", t.tertiaryContainer, t.tertiary)
+                cell.addView(u.titleSmall(s.name).apply {
+                    gravity = Gravity.CENTER; maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                cell.addView(u.bodySmall(
+                    if (sourceIsDead(s)) sourceStatusText(s) else bnNum(count) + "টি খবর",
+                    if (sourceIsDead(s)) t.error else t.onSurfaceVariant
+                ).apply { gravity = Gravity.CENTER; maxLines = 2 })
+                if (s.type == "own") cell.addView(u.infoChip("নিজের প্রকাশনা", t.tertiaryContainer, t.onTertiaryContainer)
                     .apply { layoutParams = u.lp(top = Space.xs) })
                 row.addView(cell)
             }
@@ -1434,21 +1955,25 @@ class MainActivity : Activity() {
             })
         }
 
-        // ৭) সম্পাদকের বাছাই (cluster-এ থাকা খবর আগে)
-        col.addView(u.sectionHead("সম্পাদকের বাছাই"))
+        // ৭) আলোচিত খবর — একাধিক পত্রিকায় আসা খবর আগে (সম্পাদক বাছেন না, হিসাবটা সৎভাবে বলা)
         val clusterIds = feed.clusters.flatMap { it.storyIds }.toSet()
-        val picks = vis.sortedWith(
+        val picks = vis.filter { it.id !in shown }.sortedWith(
             compareByDescending<Story> { it.id in clusterIds }.thenByDescending { it.epochMs }
         ).take(3)
-        val rankCard = u.outlinedCard().apply { layoutParams = u.lp(bottom = Space.md) }
-        picks.forEachIndexed { idx, st -> rankCard.addView(rankedRow(idx + 1, st, idx == picks.lastIndex)) }
-        col.addView(rankCard)
-        col.addView(u.bodySmall("সবচেয়ে পড়া তালিকা পাঠকের পড়ার হিসাব জমলে এখানে আসবে — বানানো সংখ্যা দেখানো হয় না।").apply {
-            gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.sm, bottom = Space.md)
-        })
+        if (picks.isNotEmpty()) {
+            col.addView(u.sectionHead("আলোচিত খবর"))
+            val rankCard = u.outlinedCard().apply { layoutParams = u.lp(bottom = Space.md) }
+            picks.forEachIndexed { idx, st ->
+                rankCard.addView(rankedRow(idx + 1, st, idx == picks.lastIndex)); shown += st.id
+            }
+            col.addView(rankCard)
+            col.addView(u.bodySmall("একাধিক পত্রিকায় আসা ও টাটকা খবর আগে — যন্ত্রের হিসাব, সম্পাদকের বাছাই নয়।").apply {
+                gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.sm, bottom = Space.md)
+            })
+        }
 
         // ৮) নিজের প্রকাশনার বিজ্ঞাপন কার্ড — লেবেলসহ একটিই, আলাদা ব্লক নয়
-        vis.firstOrNull { it.own }?.let { own ->
+        vis.firstOrNull { it.own && it.id !in shown }?.let { own ->
             val ad = u.vbox(Space.lg).apply {
                 background = u.cardBackground(t.tertiaryContainer, Shape.lg, t.outlineVariant, t.tertiary)
                 u.applySoftShadow(this, 2f)
@@ -1457,9 +1982,10 @@ class MainActivity : Activity() {
                 setOnClickListener { openArticle(own.id) }
                 u.addPressFeedback(this)
             }
+            u.markButton(ad, "নিজের প্রকাশনা: ${own.title} — ${own.sourceName}")
             val adHead = u.hbox()
-            adHead.addView(u.infoChip("বিজ্ঞাপন", t.tertiary, Color.WHITE))
-            adHead.addView(u.bodySmall("নিজের প্রকাশনা · ${own.sourceName}"))
+            adHead.addView(u.infoChip("নিজের প্রকাশনা", t.tertiary, t.onTertiary))
+            adHead.addView(u.bodySmall(own.sourceName))
             ad.addView(adHead)
             ad.addView(u.titleMedium(own.title).apply { layoutParams = u.lp(top = Space.md) })
             val adSummary = own.autoSummary?.text?.ifBlank { own.summary } ?: own.summary
@@ -1488,7 +2014,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(Space.sm) }
             })
             head.addView(u.infoChip("${bnNum(items.size)}টি পত্রিকা", t.primaryContainer, t.onPrimaryContainer))
-            head.addView(u.bodySmall("${formatTime(cl.firstAt)} থেকে"))
+            head.addView(u.bodySmall("${relativeTime(cl.firstAt)} থেকে"))
             card.addView(head)
             card.addView(u.categoryLabel("একই খবর, ভিন্ন পত্রিকা", t.primary).apply {
                 layoutParams = u.lp(top = Space.md)
@@ -1509,6 +2035,7 @@ class MainActivity : Activity() {
                     setPadding(dp(Space.sm), dp(Space.sm), dp(Space.sm), dp(Space.sm))
                     background = u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
                     isClickable = true; isFocusable = true
+                    u.markButton(this, "${st.title} — ${st.sourceName}")
                     setOnClickListener { openArticle(st.id) }
                 }
                 r.addView(u.accentDot(u.sourceAccent(st.sourceId)))
@@ -1568,16 +2095,37 @@ class MainActivity : Activity() {
         col.addView(u.headlineMedium("সর্বশেষ খবর").apply { layoutParams = u.lp(bottom = Space.md) })
         col.addView(feedStatusRow())
         col.addView(u.labelMedium("বিভাগ", t.primary).apply { layoutParams = u.lp(bottom = Space.sm) })
-        col.addView(chipScroll(listOf("সব") + CATEGORIES, { it == latestCat }) { latestCat = it; render() })
+        // chip-এ সংখ্যা; শূন্য হলে আগেই জানা যাবে খবর নেই
+        val catLabels = listOf("সব") + CATEGORIES.map { cat ->
+            val c = categoryCount(cat)
+            if (c == 0) "$cat (খবর নেই)" else "$cat (${bnNum(c)})"
+        }
+        col.addView(chipScroll(catLabels, { label ->
+            label == latestCat || label.startsWith("$latestCat (")
+        }) { label ->
+            latestCat = if (label == "সব") "সব" else CATEGORIES.first { label.startsWith(it) }
+            render()
+        })
         col.addView(u.labelMedium("পত্রিকা", t.primary).apply { layoutParams = u.lp(top = Space.sm, bottom = Space.sm) })
-        val sourceNames = listOf("সব") + feed.sources.filter { it.enabled }.map { it.name }
-        col.addView(chipScroll(sourceNames, { it == latestSource }) { latestSource = it; render() })
+        val sourceLabels = listOf("সব") + feed.sources.map { src ->
+            if (sourceIsDead(src)) "${src.name} (খবর নেই)" else src.name
+        }
+        col.addView(chipScroll(sourceLabels, { label ->
+            label == latestSource || label == "$latestSource (খবর নেই)"
+        }) { label ->
+            latestSource = label.removeSuffix(" (খবর নেই)"); render()
+        })
+        if (latestCat != "সব" || latestSource != "সব") {
+            col.addView(u.textButton("ছাঁকনি মুছুন", "close") {
+                latestCat = "সব"; latestSource = "সব"; render()
+            })
+        }
         var list = visible()
         if (latestCat != "সব") list = list.filter { it.category == latestCat }
         if (latestSource != "সব") list = list.filter { it.sourceName == latestSource }
         col.addView(u.bodySmall("${bnNum(list.size)}টি খবর").apply { layoutParams = u.lp(top = Space.md, bottom = Space.md) })
-        if (list.isEmpty()) col.addView(u.emptyState("sort", "এই filter-এ কোনো খবর নেই",
-            "অন্য বিভাগ বা পত্রিকা বাছাই করে দেখুন।", "filter মুছুন") {
+        if (list.isEmpty()) col.addView(u.emptyState("sort", "এই ছাঁকনিতে কোনো খবর নেই",
+            "এই বিভাগ/পত্রিকায় এখনো খবর আসেনি। অন্য বিভাগ বা পত্রিকা বাছাই করে দেখুন।", "ছাঁকনি মুছুন") {
             latestCat = "সব"; latestSource = "সব"; render()
         })
         else list.forEach { col.addView(storyCard(it)) }
@@ -1600,7 +2148,7 @@ class MainActivity : Activity() {
         var row = u.hbox(); var n = 0
         CATEGORIES.forEach { cat ->
             if (n == 2) { col.addView(row); row = u.hbox(); n = 0 }
-            val count = vis.count { it.category == cat }
+            val count = categoryCount(cat)
             val followed = cat in prefs.followTopics
             val cell = u.vbox().apply {
                 background = u.cardBackground(t.surface, Shape.lg, t.outlineVariant, t.primary)
@@ -1621,14 +2169,20 @@ class MainActivity : Activity() {
                     layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
                 })
             })
-            if (followed) iconRow.addView(u.infoChip("follow", t.tertiaryContainer, t.tertiary).apply {
+            if (followed) iconRow.addView(u.infoChip("অনুসরণ", t.tertiaryContainer, t.onTertiaryContainer).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginStart = dp(Space.sm) }
             })
             cell.addView(iconRow)
-            cell.addView(u.titleSmall(cat).apply { layoutParams = u.lp(top = Space.md) })
-            cell.addView(u.bodySmall("${bnNum(count)}টি খবর"))
+            u.markButton(cell, cat + if (count == 0) " — এখনো খবর নেই" else " — ${bnNum(count)}টি খবর", followed)
+            cell.addView(u.titleSmall(cat).apply {
+                layoutParams = u.lp(top = Space.md); maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            cell.addView(u.bodySmall(
+                if (count == 0) "এখনো খবর নেই" else "${bnNum(count)}টি খবর",
+                if (count == 0) t.error else t.onSurfaceVariant))
             row.addView(cell); n++
         }
         if (n > 0) {
@@ -1639,17 +2193,16 @@ class MainActivity : Activity() {
         }
 
         col.addView(u.sectionHead("জেলা (৬৪)"))
-        col.addView(u.bodyMedium("জেলায় চাপ দিলে follow হবে; জেলার খবর হোমে ও drawer-এ আসবে।", t.onSurfaceVariant)
+        col.addView(u.bodyMedium("জেলায় চাপ দিলে সেই জেলার খবরের পাতা খুলবে; সেখান থেকে অনুসরণও করা যাবে। টিক চিহ্ন মানে অনুসরণ করা জেলা।", t.onSurfaceVariant)
             .apply { layoutParams = u.lp(bottom = Space.md) })
-        col.addView(chipFlow(DISTRICTS64, { it in prefs.followDistricts }) { d ->
-            val set = prefs.followDistricts
-            val added = if (d in set) { set.remove(d); false } else { set.add(d); true }
-            prefs.followDistricts = set; render()
-            snackbar(if (added) "$d follow করা হয়েছে" else "$d follow বাদ দেওয়া হয়েছে")
+        // অনুসরণ করা জেলা আগে, তারপর বাকি — খুঁজতে সুবিধা
+        val orderedDistricts = DISTRICTS64.sortedByDescending { it in prefs.followDistricts }
+        col.addView(chipFlow(orderedDistricts, { it in prefs.followDistricts }) { d ->
+            go(Screen.ListPage(d + " জেলার খবর", "district", d))
         })
 
-        col.addView(u.sectionHead("পত্রিকা", "follow / block") { go(Screen.SourcesManage) })
-        feed.sources.filter { it.enabled }.forEach { s ->
+        col.addView(u.sectionHead("পত্রিকা", "অনুসরণ / বন্ধ") { go(Screen.SourcesManage) })
+        feed.sources.forEach { s ->
             val r = u.hbox().apply {
                 minimumHeight = dp(64)
                 setPadding(dp(Space.lg), dp(Space.md), dp(Space.md), dp(Space.md))
@@ -1657,17 +2210,21 @@ class MainActivity : Activity() {
                 u.applySoftShadow(this, 2f)
                 u.addPressFeedback(this)
                 isClickable = true; isFocusable = true
+                u.markButton(this, s.name + " — " + sourceStatusText(s))
                 layoutParams = u.lp(bottom = Space.sm)
                 setOnClickListener { go(Screen.ListPage(s.name, "source", s.id)) }
             }
-            r.addView(u.text(s.name.take(1), Type.titleMedium, t.onPrimary, android.graphics.Typeface.BOLD).apply {
+            r.addView(u.text(u.initialOf(s.name), Type.titleMedium, t.onPrimary, android.graphics.Typeface.BOLD).apply {
                 gravity = Gravity.CENTER
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 18f)
                 background = u.circle(u.sourceAccent(s.id))
                 layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(Space.md) }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
             val texts = u.vbox().apply { layoutParams = u.lp(w = 0, weight = 1f) }
             texts.addView(u.titleSmall(s.name + if (s.type == "own") " (নিজের)" else ""))
-            texts.addView(u.bodySmall("${bnNum(vis.count { it.sourceId == s.id })}টি খবর"))
+            texts.addView(u.bodySmall(sourceStatusText(s),
+                if (sourceIsDead(s)) t.error else t.onSurfaceVariant))
             r.addView(texts)
             r.addView(u.icon("chevron", t.onSurfaceVariant, 22))
             col.addView(r)
@@ -1679,13 +2236,15 @@ class MainActivity : Activity() {
         val u = ui
         val col = pageCol()
         col.addView(u.headlineMedium("সংরক্ষিত").apply { layoutParams = u.lp(bottom = Space.lg) })
-        val saved = prefs.bookmarks.mapNotNull { id ->
+        prefs.pruneSnapshots() // bookmark/history-তে নেই এমন পুরোনো snapshot মোছা
+        // সবশেষ সংরক্ষণ আগে (orderedBookmarks) — HashSet-এর এলোমেলো ক্রম নয়
+        val saved = prefs.orderedBookmarks.mapNotNull { id ->
             story(id) ?: prefs.snapshot(id)?.let { snap ->
                 runCatching { FeedParser.parse("{\"stories\":[" + snap + "]}").stories.firstOrNull() }.getOrNull()
             }
-        }.sortedByDescending { it.epochMs }
+        }
         if (saved.isEmpty()) col.addView(u.emptyState("bookmark", "কোনো খবর সংরক্ষিত নেই",
-            "খবরের কার্ডে bookmark আইকনে চাপ দিলে এখানে জমবে।", "হোমে যান") { goTab("home") })
+            "খবরের কার্ডে সংরক্ষণ আইকনে চাপ দিলে এখানে জমবে।", "হোমে যান") { goTab("home") })
         else saved.forEach { col.addView(storyCard(it)) }
 
         col.addView(u.sectionHead("পড়ার ইতিহাস",
@@ -1698,7 +2257,7 @@ class MainActivity : Activity() {
             }
         }
         if (hist.isEmpty()) col.addView(u.emptyState("history", "এখনো কোনো খবর পড়া হয়নি",
-            "যে খবর পড়বে, তা এখানে ইতিহাসে থাকবে।"))
+            "যে খবর পড়বেন, তা এখানে ইতিহাসে থাকবে।"))
         else hist.forEach { col.addView(storyCard(it, filled = true)) }
         return col
     }
@@ -1712,6 +2271,7 @@ class MainActivity : Activity() {
             if (onClick != null) {
                 background = u.rippleBg(Color.TRANSPARENT, Shape.md, t.primary)
                 isClickable = true; isFocusable = true
+                u.markButton(this, title + if (sub.isNotEmpty()) " — $sub" else "")
                 setOnClickListener { onClick() }
             }
         }
@@ -1756,6 +2316,7 @@ class MainActivity : Activity() {
             thumbTintList = ColorStateList.valueOf(t.primary)
             progressBackgroundTintList = ColorStateList.valueOf(t.surfaceContainerHigh)
             minimumHeight = dp(48)
+            contentDescription = "ফন্টের আকার"
             layoutParams = u.lp(top = Space.sm)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -1769,7 +2330,8 @@ class MainActivity : Activity() {
             })
         }
         wrap.addView(seek)
-        val presets = u.hbox()
+        // বড় ফন্টে chip সারি ভেঙে নিচে যাবে (wrap), ধার ঘেঁষে কাটবে না
+        val presets = FlowLayout(this)
         listOf(0.9f to "ছোট", 1.0f to "সাধারণ", 1.15f to "বড়", 1.3f to "আরও বড়").forEach { (scale, name) ->
             presets.addView(u.filterChip(name, prefs.fontScale == scale) {
                 prefs.fontScale = scale; onDone()
@@ -1783,9 +2345,11 @@ class MainActivity : Activity() {
         val u = ui
         val col = u.vbox()
         col.addView(u.labelMedium("থিম", t.primary).apply { layoutParams = u.lp(bottom = Space.sm) })
-        listOf(Triple("light", "sun", "লাইট"), Triple("dark", "moon", "ডার্ক"), Triple("sepia", "contrast", "সেপিয়া"))
+        listOf(Triple("system", "contrast", "ফোনের সঙ্গে মিলিয়ে"), Triple("light", "sun", "লাইট"),
+            Triple("dark", "moon", "ডার্ক"), Triple("sepia", "contrast", "সেপিয়া"))
             .forEach { (key, icon, label) ->
-                col.addView(sheetOption(icon, label, "", prefs.theme == key) {
+                col.addView(sheetOption(icon, label,
+                    if (key == "system") "ফোন গাঢ় মোডে থাকলে অ্যাপও গাঢ় হবে" else "", prefs.theme == key) {
                     prefs.theme = key; closeSheet(); render()
                 })
             }
@@ -1828,9 +2392,10 @@ class MainActivity : Activity() {
             background = u.circle(t.primary)
             layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(Space.lg) }
             if (prefs.userName.isNotEmpty()) addView(u.text(
-                prefs.userName.take(1), Type.titleLarge, t.onPrimary, android.graphics.Typeface.BOLD
+                u.initialOf(prefs.userName), Type.titleLarge, t.onPrimary, android.graphics.Typeface.BOLD
             ).apply {
                 gravity = Gravity.CENTER
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 22f)
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
                 )
@@ -1840,25 +2405,24 @@ class MainActivity : Activity() {
         })
         val pTexts = u.vbox().apply { layoutParams = u.lp(w = 0, weight = 1f) }
         pTexts.addView(u.titleLarge(
-            if (prefs.userName.isNotEmpty()) prefs.userName else "Guest পাঠক", t.onPrimaryContainer))
+            if (prefs.userName.isNotEmpty()) prefs.userName else "অতিথি পাঠক", t.onPrimaryContainer))
         if (prefs.userEmail.isNotEmpty()) pTexts.addView(u.bodyMedium(
             prefs.userEmail, t.onPrimaryContainer))
         pTexts.addView(u.bodyMedium(
-            "Follow: ${bnNum(prefs.followDistricts.size)} জেলা · ${bnNum(prefs.followTopics.size)} বিষয় · ${bnNum(prefs.followSources.size)} পত্রিকা",
+            "অনুসরণ: ${bnNum(prefs.followDistricts.size)} জেলা · ${bnNum(prefs.followTopics.size)} বিষয় · ${bnNum(prefs.followSources.size)} পত্রিকা",
             t.onPrimaryContainer))
         pRow.addView(pTexts)
         profile.addView(pRow)
-        if (prefs.userName.isEmpty()) profile.addView(u.filledButton("Google দিয়ে login", "person") { googleLogin() }
+        if (prefs.userName.isEmpty()) profile.addView(googleLoginButton(filled = true)
             .apply { layoutParams = u.lp(top = Space.lg) })
-        else profile.addView(u.outlinedButton("Logout", "logout") {
-            auth.signOut(); prefs.userName = ""; prefs.userEmail = ""; prefs.firebaseUid = ""
-            render(); snackbar("Logout হয়েছে")
-        }.apply { layoutParams = u.lp(top = Space.lg) })
+        else profile.addView(u.outlinedButton("বের হয়ে যান", "logout") { logoutSheet() }
+            .apply { layoutParams = u.lp(top = Space.lg) })
         col.addView(profile)
 
         col.addView(u.sectionHead("পড়ার সেটিংস"))
         val themeRow = u.hbox().apply { layoutParams = u.lp(bottom = Space.md) }
-        listOf(Triple("light", "sun", "লাইট"), Triple("dark", "moon", "ডার্ক"), Triple("sepia", "contrast", "সেপিয়া"))
+        listOf(Triple("system", "contrast", "ফোনের সঙ্গে"), Triple("light", "sun", "লাইট"),
+            Triple("dark", "moon", "ডার্ক"), Triple("sepia", "contrast", "সেপিয়া"))
             .forEachIndexed { idx, (key, icon, label) ->
                 val on = prefs.theme == key
                 val cell = u.vbox().apply {
@@ -1869,7 +2433,8 @@ class MainActivity : Activity() {
                                  else u.rippleBg(t.surface, Shape.lg, t.primary, t.outlineVariant)
                     isClickable = true; isFocusable = true
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        .apply { if (idx < 2) marginEnd = dp(Space.sm) }
+                        .apply { if (idx < 3) marginEnd = dp(Space.sm) }
+                    u.markButton(this, "থিম: $label", on)
                     setOnClickListener { prefs.theme = key; render() }
                 }
                 cell.addView(u.icon(icon, if (on) t.onPrimaryContainer else t.onSurfaceVariant, 26).apply {
@@ -1878,7 +2443,14 @@ class MainActivity : Activity() {
                     }
                 })
                 cell.addView(u.labelLarge(label, if (on) t.onPrimaryContainer else t.onSurface).apply {
-                    gravity = Gravity.CENTER
+                    gravity = Gravity.CENTER; maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                })
+                if (on) cell.addView(u.icon("check", t.onPrimaryContainer, 18).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(2)
+                    }
                 })
                 themeRow.addView(cell)
             }
@@ -1891,30 +2463,33 @@ class MainActivity : Activity() {
         col.addView(fontCard)
 
         val imgSwitch = MaterialSwitch(this, t, prefs.imagesOn).apply {
+            switchLabel = "ছবি দেখান"
             onChange = { checked ->
                 prefs.imagesOn = checked
                 render()
-                snackbar(if (checked) "ছবি চালু — এখন থাম্বনাইল লোড হবে" else "ছবি বন্ধ — খবর শুধু লেখায় দ্রুত লোড হবে")
+                snackbar(if (checked) "ছবি চালু — এখন ছোট ছবি লোড হবে" else "ছবি বন্ধ — খবর শুধু লেখায় দ্রুত লোড হবে")
             }
         }
         col.addView(settingsGroup(listOf(
             settingRow("image", "ছবি দেখান",
-                if (prefs.imagesOn) "চালু: খবরের কার্ডে থাম্বনাইল লোড হয়"
-                else "বন্ধ (default): থাম্বনাইল লোড হয় না, খবর শুধু লেখায় দ্রুত আসে", imgSwitch),
+                if (prefs.imagesOn) "চালু: খবরের কার্ডে ছোট ছবি লোড হয় (প্রকাশকের সার্ভার থেকে)"
+                else "বন্ধ: ছোট ছবি লোড হয় না, খবর শুধু লেখায় দ্রুত আসে ও ডেটা বাঁচে",
+                imgSwitch) { imgSwitch.performClick() },
             settingRow("clock", "অটো হালনাগাদ",
-                "অ্যাপ খোলা থাকলে ${RefreshLogic.label(prefs.refreshMinutes)} পরপর নতুন খবর দেখা হবে",
+                if (prefs.refreshMinutes == 0) "বন্ধ: শুধু নিজে টেনে বা চেপে হালনাগাদ হবে"
+                else "অ্যাপ খোলা থাকলে ${RefreshLogic.label(prefs.refreshMinutes)} পরপর নতুন খবর দেখা হবে",
                 ui.icon("chevron", t.onSurfaceVariant, 22)) { refreshIntervalSheet() }
         )))
 
         col.addView(u.sectionHead("পছন্দ ও নিয়ন্ত্রণ"))
         col.addView(settingsGroup(listOf(
-            settingRow("newspaper", "পত্রিকা follow / block", "কোন পত্রিকা দেখবে, কোনটা নয়",
+            settingRow("newspaper", "পত্রিকা অনুসরণ / বন্ধ", "কোন পত্রিকা দেখবেন, কোনটা নয়",
                 ui.icon("chevron", t.onSurfaceVariant, 22)) { go(Screen.SourcesManage) },
-            settingRow("key", "Keyword block", "শব্দ থাকা খবর লুকিয়ে রাখুন",
+            settingRow("key", "শব্দ বন্ধ করা", "শব্দ থাকা খবর লুকিয়ে রাখুন",
                 ui.icon("chevron", t.onSurfaceVariant, 22)) { go(Screen.KeywordsManage) },
             settingRow("location", "জেলা ও বিষয় বাছাই", "বিভাগ পাতা থেকে বদলান",
                 ui.icon("chevron", t.onSurfaceVariant, 22)) { goTab("cats") },
-            settingRow("refresh", "Onboarding আবার দেখুন", "প্রথমবারের বাছাই আবার করুন",
+            settingRow("refresh", "প্রথমবারের বাছাই আবার দেখুন", "জেলা, বিষয় ও পত্রিকা আবার বাছাই করুন",
                 ui.icon("chevron", t.onSurfaceVariant, 22)) {
                 tmpDistricts.clear(); tmpDistricts.addAll(prefs.followDistricts)
                 tmpTopics.clear(); tmpTopics.addAll(prefs.followTopics)
@@ -1930,10 +2505,10 @@ class MainActivity : Activity() {
             settingRow("zap", "আপডেট দেখুন",
                 "বর্তমান সংস্করণ ${BuildConfig.VERSION_NAME} (${bnNum(BuildConfig.VERSION_CODE)})",
                 ui.icon("chevron", t.onSurfaceVariant, 22)) { checkForUpdate(manual = true) },
-            settingRow("info", "অ্যাপ সম্পর্কে ও privacy", "কীভাবে খবর আসে, তথ্য কোথায় থাকে",
+            settingRow("info", "অ্যাপ সম্পর্কে ও গোপনীয়তা", "কীভাবে খবর আসে, তথ্য কোথায় থাকে",
                 ui.icon("chevron", t.onSurfaceVariant, 22)) { go(Screen.About) }
         )))
-        col.addView(u.bodySmall("খবরপাতা · সংস্করণ ${BuildConfig.VERSION_NAME}\nবাইরের খবরের headline, summary, source ও মূল লিংক দেখানো হয়; পুরো লেখা মূল পত্রিকায়।").apply {
+        col.addView(u.bodySmall("খবরপাতা · সংস্করণ ${BuildConfig.VERSION_NAME}\nবাইরের খবরের শিরোনাম, সংক্ষেপ, পত্রিকার নাম ও মূল লিংক দেখানো হয়; পুরো লেখা মূল পত্রিকায়।").apply {
             gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.md, bottom = Space.md)
         })
         return col
@@ -1951,6 +2526,9 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(Space.md) }
         })
         val input = EditText(this).apply {
+            tag = "searchInput"
+            contentDescription = hint
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             this.hint = hint
             setText(initial)
             setSelection(text.length)
@@ -1968,8 +2546,18 @@ class MainActivity : Activity() {
             })
         }
         bar.addView(input)
-        bar.addView(u.iconButton("close", t.onSurfaceVariant, null, "মুছুন") {
+        val clearBtn = u.iconButton("close", t.onSurfaceVariant, null, "লেখা মুছুন") {
             input.setText("")
+            input.requestFocus()
+        }
+        clearBtn.visibility = if (initial.isEmpty()) View.GONE else View.VISIBLE
+        bar.addView(clearBtn)
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                clearBtn.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+            }
         })
         return bar
     }
@@ -1986,25 +2574,38 @@ class MainActivity : Activity() {
                 if (searchQuery.isBlank()) "সাম্প্রতিক খবর" else "‘$searchQuery’ — ${bnNum(results.size)}টি ফল",
                 t.primary
             ).apply { layoutParams = u.lp(top = Space.lg, bottom = Space.md) })
-            if (results.isEmpty()) resultsBox.addView(u.emptyState("search", "কিছু পাওয়া যায়নি",
-                "অন্য শব্দ দিয়ে চেষ্টা করো।"))
+            if (results.isEmpty() && searchQuery.isNotBlank()) resultsBox.addView(u.emptyState("search", "কিছু পাওয়া যায়নি",
+                "অন্য শব্দ দিয়ে চেষ্টা করুন, অথবা বানান দেখুন।"))
+            else if (searchQuery.isBlank()) {
+                resultsBox.addView(u.labelMedium("জনপ্রিয় বিষয়", t.primary)
+                    .apply { layoutParams = u.lp(bottom = Space.sm) })
+                resultsBox.addView(chipFlow(
+                    listOf("ঢাকা", "ক্রিকেট", "চাকরি", "আবহাওয়া", "নির্বাচন", "কাস্টমস"),
+                    { false }) { q -> searchQuery = q; render() })
+            }
             else results.forEach { resultsBox.addView(storyCard(it)) }
         }
         col.addView(searchBar("খবর, পত্রিকা, জেলা বা বিষয় লিখুন", searchQuery) { q ->
-            searchQuery = q; fillResults()
+            searchQuery = q; fillResults(); scheduleUiStateSave()
+            // প্রতি অক্ষরে সার্ভারে নয় — লেখা থামলে ৪০০ms পর খোঁজা
+            searchDebounce?.let { handler.removeCallbacks(it) }
             if (q.trim().length >= 2) {
-                val key = "search:" + q.trim()
-                if (key !in fetchedKeys) {
-                    fetchedKeys += key
-                    thread {
-                        val extra = Api.fetchStories("/api/search?q=" +
-                            java.net.URLEncoder.encode(q.trim(), "UTF-8"))
-                        if (extra.isNotEmpty()) runOnUiThread {
-                            mergeStories(extra)
-                            if (stack.lastOrNull() is Screen.Search) render()
+                val runnable = Runnable {
+                    val key = "search:" + q.trim()
+                    if (key !in fetchedKeys) {
+                        fetchedKeys += key
+                        thread {
+                            val extra = Api.fetchStories("/api/search?q=" +
+                                java.net.URLEncoder.encode(q.trim(), "UTF-8"))
+                            if (extra.isNotEmpty()) runOnUiThread {
+                                mergeStories(extra)
+                                if (stack.lastOrNull() is Screen.Search) render()
+                            }
                         }
                     }
                 }
+                searchDebounce = runnable
+                handler.postDelayed(runnable, 400)
             }
         })
         col.addView(resultsBox)
@@ -2020,23 +2621,23 @@ class MainActivity : Activity() {
         when (screen.kind) {
             "category" -> {
                 val on = screen.key in prefs.followTopics
-                val followBtn = if (on) u.tonalButton("বিষয় follow করা আছে — বাদ দিন", "check") {
+                val followBtn = if (on) u.tonalButton("বিষয় অনুসরণ করা আছে — বাদ দিন", "check") {
                     val set = prefs.followTopics; set.remove(screen.key)
-                    prefs.followTopics = set; render(); snackbar("follow বাদ দেওয়া হয়েছে")
-                } else u.filledButton("বিষয় follow করুন", "plus") {
+                    prefs.followTopics = set; render(); snackbar("অনুসরণ বাদ দেওয়া হয়েছে")
+                } else u.filledButton("বিষয় অনুসরণ করুন", "plus") {
                     val set = prefs.followTopics; set.add(screen.key)
-                    prefs.followTopics = set; render(); snackbar("বিষয় follow করা হয়েছে")
+                    prefs.followTopics = set; render(); snackbar("বিষয় অনুসরণ করা হয়েছে")
                 }
                 col.addView(followBtn.apply { layoutParams = u.lp(bottom = Space.lg) })
             }
             "district" -> {
                 val on = screen.key in prefs.followDistricts
-                val followBtn = if (on) u.tonalButton("জেলা follow করা আছে — বাদ দিন", "check") {
+                val followBtn = if (on) u.tonalButton("জেলা অনুসরণ করা আছে — বাদ দিন", "check") {
                     val set = prefs.followDistricts; set.remove(screen.key)
-                    prefs.followDistricts = set; render(); snackbar("follow বাদ দেওয়া হয়েছে")
-                } else u.filledButton("জেলা follow করুন", "location") {
+                    prefs.followDistricts = set; render(); snackbar("অনুসরণ বাদ দেওয়া হয়েছে")
+                } else u.filledButton("জেলা অনুসরণ করুন", "location") {
                     val set = prefs.followDistricts; set.add(screen.key)
-                    prefs.followDistricts = set; render(); snackbar("জেলা follow করা হয়েছে")
+                    prefs.followDistricts = set; render(); snackbar("জেলা অনুসরণ করা হয়েছে")
                 }
                 col.addView(followBtn.apply { layoutParams = u.lp(bottom = Space.lg) })
             }
@@ -2044,22 +2645,22 @@ class MainActivity : Activity() {
                 val on = screen.key in prefs.followSources
                 val blocked = screen.key in prefs.blockedSources
                 val row = u.hbox().apply { layoutParams = u.lp(bottom = Space.lg) }
-                val followBtn = if (on) u.tonalButton("follow করা আছে", "check") {
+                val followBtn = if (on) u.tonalButton("অনুসরণ করা আছে", "check") {
                     val set = prefs.followSources; set.remove(screen.key)
                     prefs.followSources = set; render()
-                } else u.filledButton("follow করুন", "plus") {
+                } else u.filledButton("অনুসরণ করুন", "plus") {
                     val set = prefs.followSources; set.add(screen.key)
                     prefs.followSources = set
                     val bs = prefs.blockedSources; bs.remove(screen.key); prefs.blockedSources = bs
                     render()
                 }
                 row.addView(followBtn.apply { layoutParams = u.lp(w = 0, weight = 1f, end = Space.sm) })
-                row.addView(u.outlinedButton(if (blocked) "block তুলুন" else "block করুন", "block") {
+                row.addView(u.outlinedButton(if (blocked) "বন্ধ তুলুন" else "বন্ধ করুন", "block") {
                     val set = prefs.blockedSources; if (blocked) set.remove(screen.key) else set.add(screen.key)
                     prefs.blockedSources = set
                     if (!blocked) { val fs = prefs.followSources; fs.remove(screen.key); prefs.followSources = fs }
                     render()
-                    snackbar(if (blocked) "Block তোলা হয়েছে" else "পত্রিকা block করা হয়েছে")
+                    snackbar(if (blocked) "বন্ধ তোলা হয়েছে" else "পত্রিকা বন্ধ করা হয়েছে")
                 }.apply { layoutParams = u.lp(w = 0, weight = 1f) })
                 col.addView(row)
             }
@@ -2072,8 +2673,12 @@ class MainActivity : Activity() {
                 else -> true
             }
         }
-        if (list.isEmpty()) col.addView(u.emptyState("newspaper", "এখানে এখনো খবর নেই",
-            "নতুন খবর এলে এখানে দেখাবে।"))
+        if (list.isEmpty()) {
+            val src = if (screen.kind == "source") feed.sources.firstOrNull { it.id == screen.key } else null
+            col.addView(u.emptyState("newspaper", "এখানে এখনো খবর নেই",
+                if (src != null && sourceIsDead(src)) sourceStatusText(src) + "। নতুন খবর এলে এখানে দেখাবে।"
+                else "নতুন খবর এলে এখানে দেখাবে।"))
+        }
         else list.forEach { col.addView(storyCard(it)) }
         return col
     }
@@ -2150,9 +2755,21 @@ class MainActivity : Activity() {
         ).apply { layoutParams = u.lp(w = 0, weight = 1f) })
         col.addView(disclaimer)
         col.addView(u.headlineMedium(st.title).apply { layoutParams = u.lp(top = Space.md) })
-        col.addView(u.bodySmall(formatTime(st.publishedAt)).apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
-        st.autoSummary?.let { col.addView(autoSummaryCard(it)) }
-        if (prefs.imagesOn && st.imageUrl.isNotEmpty()) col.addView(imageBox(st, 220))
+        col.addView(u.bodySmall("${relativeTime(st.publishedAt)} · ${safeFullTime(st.publishedAt)}")
+            .apply { layoutParams = u.lp(top = Space.sm, bottom = Space.lg) })
+        // এক নজরে আর পত্রিকার সংক্ষেপ প্রায় একই হলে একটাই দেখানো (দ্বিগুণ নয়)
+        val autoText = st.autoSummary?.text?.trim() ?: ""
+        val summaryText = st.summary.trim()
+        val summariesDuplicate = autoText.isNotEmpty() && summaryText.isNotEmpty() &&
+            (autoText == summaryText || autoText.startsWith(summaryText.take(60)) ||
+                summaryText.startsWith(autoText.take(60)))
+        val showAutoSummary = st.autoSummary != null && !summariesDuplicate
+        if (showAutoSummary) col.addView(autoSummaryCard(st.autoSummary!!))
+        if (prefs.imagesOn && st.imageUrl.isNotEmpty()) {
+            col.addView(imageBox(st, 220))
+            col.addView(u.bodySmall("ছবি: ${st.sourceName} (মূল প্রকাশকের সার্ভার থেকে)")
+                .apply { layoutParams = u.lp(bottom = Space.lg) })
+        }
 
         if (st.own) {
             // Native reader — নিজের সাইটের পুরো লেখা; home feed-এ body থাকে না,
@@ -2185,7 +2802,8 @@ class MainActivity : Activity() {
                 .apply { layoutParams = u.lp(top = Space.sm) })
         } else {
             // বাইরের পত্রিকা: summary + মূল পাতা in-app browser-এ (পুরো লেখা copy নয়)
-            if (st.summary.isNotEmpty()) {
+            val hasAnySummary = st.summary.isNotEmpty() || autoText.isNotEmpty()
+            if (st.summary.isNotEmpty() && !showAutoSummary) {
                 val box = u.vbox().apply {
                     background = u.shape(t.surfaceContainerLow, Shape.lg, t.outlineVariant)
                     setPadding(dp(Space.xl), dp(Space.xl), dp(Space.xl), dp(Space.xl))
@@ -2194,14 +2812,30 @@ class MainActivity : Activity() {
                 box.addView(u.labelMedium("পত্রিকার সংক্ষেপ", t.primary))
                 box.addView(u.bodyLarge(st.summary).apply { layoutParams = u.lp(top = Space.sm) })
                 col.addView(box)
-            } else {
-                col.addView(u.bodyMedium("এই পত্রিকার feed-এ summary পাওয়া যায়নি। পুরো খবর মূল পত্রিকায় পড়ুন।",
-                    t.onSurfaceVariant).apply { layoutParams = u.lp(bottom = Space.lg) })
+            } else if (!hasAnySummary) {
+                val box = u.vbox().apply {
+                    background = u.shape(t.surfaceContainerLow, Shape.lg, t.outlineVariant)
+                    setPadding(dp(Space.xl), dp(Space.xl), dp(Space.xl), dp(Space.xl))
+                    layoutParams = u.lp(bottom = Space.lg)
+                }
+                box.addView(u.titleMedium("সংক্ষেপ পাওয়া যায়নি"))
+                box.addView(u.bodyLarge(
+                    "এই পত্রিকা খবরের সঙ্গে সংক্ষেপ পাঠায়নি, তাই বানানো লেখা বসানো হয়নি। " +
+                    "পুরো খবরটি মূল পত্রিকার পাতায় পড়ুন।", t.onSurfaceVariant)
+                    .apply { layoutParams = u.lp(top = Space.sm) })
+                col.addView(box)
             }
-            col.addView(u.filledButton("পুরো খবর পড়ুন", "newspaper") { openInApp(st.url, st.sourceName) })
-            col.addView(u.bodySmall("মূল পত্রিকার আসল পাতা অ্যাপের ভিতরেই খুলবে — যেমন আছে তেমন, বিজ্ঞাপনসহ। খবরপাতা মূল প্রকাশক নয়; headline ও summary মূল পত্রিকার, কৃতিত্বসহ।").apply {
+            col.addView(u.filledButton(
+                if (hasAnySummary) "পুরো খবর পড়ুন" else "মূল পত্রিকায় পুরো খবর পড়ুন", "newspaper"
+            ) { openInApp(st.url, st.sourceName) }.apply {
+                minimumHeight = dp(56)
+                layoutParams = u.lp(bottom = Space.sm)
+            })
+            col.addView(u.bodySmall("মূল পত্রিকার আসল পাতা অ্যাপের ভিতরেই খুলবে — যেমন আছে তেমন, বিজ্ঞাপনসহ। খবরপাতা মূল প্রকাশক নয়; শিরোনাম ও সংক্ষেপ মূল পত্রিকার, কৃতিত্বসহ।").apply {
                 gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.md)
             })
+            col.addView(u.tonalButton("পড়ার সেটিংস", "text") { readingSheet() }
+                .apply { layoutParams = u.lp(top = Space.md) })
         }
 
         val cluster = NewsLogic.clusterForStory(feed, st.id)
@@ -2217,7 +2851,9 @@ class MainActivity : Activity() {
             if (saved) "bookmarkFilled" else "bookmark"
         ) {
             val added = prefs.toggleBookmark(st.id); render()
-            snackbar(if (added) "সংরক্ষিত হয়েছে" else "সংরক্ষণ থেকে সরানো হয়েছে")
+            snackbar(if (added) "সংরক্ষিত হয়েছে" else "সংরক্ষণ থেকে সরানো হয়েছে", "ফিরিয়ে আনুন") {
+                prefs.toggleBookmark(st.id); render()
+            }
         }.apply { layoutParams = u.lp(w = 0, weight = 1f, end = Space.sm) })
         actions.addView(u.outlinedButton("শেয়ার", "share") { shareStory(st) }
             .apply { layoutParams = u.lp(w = 0, weight = 1f) })
@@ -2241,7 +2877,7 @@ class MainActivity : Activity() {
         val col = pageCol()
         val cluster = feed.clusters.firstOrNull { it.id == clusterId }
         if (cluster == null) {
-            col.addView(u.emptyState("compare", "তুলনার খবর পাওয়া যায়নি", "এই cluster আর নেই।",
+            col.addView(u.emptyState("compare", "তুলনার খবর পাওয়া যায়নি", "এই তুলনার খবর আর নেই।",
                 "হোমে যান") { goTab("home") })
             return col
         }
@@ -2250,27 +2886,18 @@ class MainActivity : Activity() {
         col.addView(u.labelMedium("একই খবর, সব পত্রিকা", t.primary))
         col.addView(u.headlineMedium(cluster.title).apply { layoutParams = u.lp(top = Space.sm) })
         col.addView(u.bodyMedium(
-            "${bnNum(items.size)}টি পত্রিকা খবরটি দিয়েছে · প্রথম ${formatTime(cluster.firstAt)} · সর্বশেষ ${formatTime(cluster.latestAt)}",
+            "${bnNum(items.size)}টি পত্রিকা খবরটি দিয়েছে · প্রথম ${relativeTime(cluster.firstAt)} · সর্বশেষ ${relativeTime(cluster.latestAt)}",
             t.onSurfaceVariant
         ).apply { layoutParams = u.lp(top = Space.sm, bottom = Space.md) })
         cluster.autoSummary?.let { col.addView(autoSummaryCard(it)) }
 
+        col.addView(u.labelMedium("সাজানো", t.primary).apply { layoutParams = u.lp(bottom = Space.sm) })
         val sortRow = u.hbox()
         sortRow.addView(u.filterChip("সময় অনুযায়ী", compareSort == "time") { compareSort = "time"; render() })
-        sortRow.addView(u.filterChip("Follow করা আগে", compareSort == "follow") { compareSort = "follow"; render() })
-        sortRow.addView(u.textButton("সাজানো", "sort") {
-            val sheetCol = ui.vbox()
-            sheetCol.addView(sheetOption("clock", "সময় অনুযায়ী", "আগে প্রকাশিত আগে", compareSort == "time") {
-                compareSort = "time"; closeSheet(); render()
-            })
-            sheetCol.addView(sheetOption("plus", "Follow করা আগে", "follow করা পত্রিকা ওপরে", compareSort == "follow") {
-                compareSort = "follow"; closeSheet(); render()
-            })
-            showSheet("তুলনা সাজানো", sheetCol)
-        })
+        sortRow.addView(u.filterChip("অনুসরণ করা আগে", compareSort == "follow") { compareSort = "follow"; render() })
         col.addView(sortRow)
 
-        col.addView(u.sectionHead("Timeline"))
+        col.addView(u.sectionHead("সময়রেখা"))
         val timeline = u.vbox()
         items.forEachIndexed { idx, st ->
             val row = u.hbox().apply { layoutParams = u.lp(bottom = Space.md) }
@@ -2292,7 +2919,7 @@ class MainActivity : Activity() {
                 layoutParams = u.lp(w = 0, weight = 1f)
             }
             texts.addView(u.titleSmall(st.sourceName))
-            texts.addView(u.bodySmall(formatTime(st.publishedAt)))
+            texts.addView(u.bodySmall(relativeTime(st.publishedAt)))
             row.addView(texts)
             timeline.addView(row)
         }
@@ -2303,16 +2930,16 @@ class MainActivity : Activity() {
             val card = u.outlinedCard().apply { layoutParams = u.lp(bottom = Space.md) }
             val meta = u.hbox()
             meta.addView(u.sourceChip(st.sourceName, st.sourceId))
-            meta.addView(u.bodySmall(formatTime(st.publishedAt)))
+            meta.addView(u.bodySmall(relativeTime(st.publishedAt)))
             card.addView(meta)
             card.addView(u.titleMedium(st.title).apply { layoutParams = u.lp(top = Space.md) })
             if (st.summary.isNotEmpty()) card.addView(u.bodyMedium(st.summary, t.onSurfaceVariant)
                 .apply { layoutParams = u.lp(top = Space.sm) })
-            else card.addView(u.bodyMedium("এই পত্রিকার feed-এ summary পাওয়া যায়নি — বানানো summary বসানো হয়নি।",
+            else card.addView(u.bodyMedium("এই পত্রিকা সংক্ষেপ পাঠায়নি — বানানো সংক্ষেপ বসানো হয়নি।",
                 t.onSurfaceVariant).apply { layoutParams = u.lp(top = Space.sm) })
             val unique = NewsLogic.uniqueWords(st, items.filter { it.id != st.id })
             if (unique.isNotEmpty()) {
-                card.addView(u.infoChip("শুধু এই headline-এ: ${unique.joinToString(", ")}",
+                card.addView(u.infoChip("শুধু এই শিরোনামে: ${unique.joinToString(", ")}",
                     t.tertiaryContainer, t.tertiary).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2334,8 +2961,8 @@ class MainActivity : Activity() {
         }
         box.addView(u.titleSmall("মিল", t.onPrimaryContainer))
         box.addView(u.bodyMedium(
-            if (common.isEmpty()) "সব headline-এ হুবহু মিলে যাওয়া শব্দ পাওয়া যায়নি।"
-            else "সব পত্রিকার headline-এই আছে: ${common.joinToString(", ")}",
+            if (common.isEmpty()) "সব শিরোনামে হুবহু মিলে যাওয়া শব্দ পাওয়া যায়নি।"
+            else "সব পত্রিকার শিরোনামেই আছে: ${common.joinToString(", ")}",
             t.onPrimaryContainer
         ).apply { layoutParams = u.lp(top = Space.sm) })
         box.addView(u.titleSmall("পার্থক্য", t.onPrimaryContainer).apply { layoutParams = u.lp(top = Space.lg) })
@@ -2346,7 +2973,7 @@ class MainActivity : Activity() {
                 t.onPrimaryContainer
             ).apply { layoutParams = u.lp(top = Space.xs) })
         }
-        box.addView(u.bodySmall("এই মিল/পার্থক্য headline-এর শব্দ মিলিয়ে যন্ত্রে তৈরি — সম্পাদকীয় মন্তব্য নয়।",
+        box.addView(u.bodySmall("এই মিল/পার্থক্য শিরোনামের শব্দ মিলিয়ে যন্ত্রে তৈরি — সম্পাদকীয় মন্তব্য নয়।",
             t.onPrimaryContainer).apply { layoutParams = u.lp(top = Space.md) })
         col.addView(box)
         return col
@@ -2356,39 +2983,68 @@ class MainActivity : Activity() {
     fun sourcesManageView(): LinearLayout {
         val u = ui
         val col = pageCol()
-        col.addView(u.headlineMedium("পত্রিকা follow / block").apply { layoutParams = u.lp(bottom = Space.sm) })
-        col.addView(u.bodyMedium("Block করা পত্রিকার খবর কোথাও দেখাবে না।", t.onSurfaceVariant)
+        col.addView(u.headlineMedium("পত্রিকা অনুসরণ / বন্ধ").apply { layoutParams = u.lp(bottom = Space.sm) })
+        col.addView(u.bodyMedium(
+            "অনুসরণ করা পত্রিকার খবর আগে আসবে। বন্ধ করা পত্রিকার খবর কোথাও দেখাবে না। " +
+            "যে পত্রিকা থেকে এখন খবর আসছে না, তা অবস্থাসহ নিচে দেখানো হয়েছে।", t.onSurfaceVariant)
             .apply { layoutParams = u.lp(bottom = Space.lg) })
-        feed.sources.filter { it.enabled }.forEach { s ->
+        // চালু পত্রিকা আগে, বন্ধ/মৃত পরে — তবু তালিকায় থাকবে, হারিয়ে যাবে না
+        val ordered = feed.sources.sortedWith(
+            compareBy<Source> { sourceIsDead(it) }.thenBy { it.name })
+        ordered.forEach { src ->
             val card = u.outlinedCard().apply { layoutParams = u.lp(bottom = Space.md) }
             val head = u.hbox()
-            head.addView(u.text(s.name.take(1), Type.titleMedium, t.onPrimary, android.graphics.Typeface.BOLD).apply {
+            head.addView(u.text(u.initialOf(src.name), Type.titleMedium, t.onPrimary, android.graphics.Typeface.BOLD).apply {
                 gravity = Gravity.CENTER
-                background = u.circle(u.sourceAccent(s.id))
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 18f)
+                background = u.circle(u.sourceAccent(src.id))
                 layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(Space.md) }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
             val texts = u.vbox().apply { layoutParams = u.lp(w = 0, weight = 1f) }
-            texts.addView(u.titleSmall(s.name + if (s.type == "own") " (নিজের)" else ""))
-            texts.addView(u.bodySmall(when {
-                s.id in prefs.blockedSources -> "block করা"
-                s.id in prefs.followSources -> "follow করা"
-                else -> "সাধারণ"
-            }))
+            texts.addView(u.titleSmall(src.name + if (src.type == "own") " (নিজের)" else ""))
+            val stateText = when {
+                src.id in prefs.blockedSources -> "বন্ধ করা · " + sourceStatusText(src)
+                src.id in prefs.followSources -> "অনুসরণ করা · " + sourceStatusText(src)
+                else -> sourceStatusText(src)
+            }
+            texts.addView(u.bodySmall(stateText,
+                if (sourceIsDead(src)) t.error else t.onSurfaceVariant))
+            val lastOk = sourceLastSuccessAt(src)
+            if (lastOk.isNotEmpty() && parseTime(lastOk) > 0) {
+                texts.addView(u.bodySmall("শেষ সফল হালনাগাদ: ${relativeTime(lastOk)}"))
+            }
             head.addView(texts)
             card.addView(head)
-            val row = u.hbox().apply { layoutParams = u.lp(top = Space.md) }
-            val followed = s.id in prefs.followSources
-            val blocked = s.id in prefs.blockedSources
-            row.addView(u.filterChip(if (followed) "Follow করা" else "Follow", followed) {
-                val set = prefs.followSources; if (followed) set.remove(s.id) else set.add(s.id)
-                prefs.followSources = set; render()
+            val row = FlowLayout(this).apply { layoutParams = u.lp(top = Space.md) }
+            val followed = src.id in prefs.followSources
+            val blocked = src.id in prefs.blockedSources
+            val dead = sourceIsDead(src)
+            row.addView(u.filterChip(if (followed) "অনুসরণ করা" else "অনুসরণ", followed) {
+                if (dead && !followed) {
+                    snackbar("${src.name}: ${sourceStatusText(src)} — খবর এলে অনুসরণ করা যাবে")
+                } else {
+                    val set = prefs.followSources
+                    if (followed) set.remove(src.id) else {
+                        set.add(src.id)
+                        val bs = prefs.blockedSources; bs.remove(src.id); prefs.blockedSources = bs
+                    }
+                    prefs.followSources = set; render()
+                    snackbar(if (followed) "${src.name} অনুসরণ বাদ দেওয়া হয়েছে" else "${src.name} অনুসরণ করা হয়েছে")
+                }
             })
-            row.addView(u.filterChip(if (blocked) "Block করা" else "Block", blocked) {
-                val set = prefs.blockedSources; if (blocked) set.remove(s.id) else set.add(s.id)
+            row.addView(u.filterChip(if (blocked) "বন্ধ করা" else "বন্ধ করুন", blocked) {
+                val set = prefs.blockedSources
+                if (blocked) set.remove(src.id) else {
+                    set.add(src.id)
+                    val fs = prefs.followSources; fs.remove(src.id); prefs.followSources = fs
+                }
                 prefs.blockedSources = set; render()
-                snackbar(if (blocked) "${s.name} block তোলা হয়েছে" else "${s.name} block করা হয়েছে")
+                snackbar(if (blocked) "${src.name} বন্ধ তোলা হয়েছে" else "${src.name} বন্ধ করা হয়েছে")
             })
-            row.addView(u.textButton("খবর দেখুন", "chevron") { go(Screen.ListPage(s.name, "source", s.id)) })
+            row.addView(u.textButton("খবর দেখুন", "chevron") {
+                go(Screen.ListPage(src.name, "source", src.id))
+            })
             card.addView(row)
             col.addView(card)
         }
@@ -2398,8 +3054,8 @@ class MainActivity : Activity() {
     fun keywordsView(): LinearLayout {
         val u = ui
         val col = pageCol()
-        col.addView(u.headlineMedium("Keyword block").apply { layoutParams = u.lp(bottom = Space.sm) })
-        col.addView(u.bodyMedium("এই শব্দ থাকা খবর দেখাবে না।", t.onSurfaceVariant)
+        col.addView(u.headlineMedium("শব্দ বন্ধ করা").apply { layoutParams = u.lp(bottom = Space.sm) })
+        col.addView(u.bodyMedium("এই শব্দ শিরোনাম বা সংক্ষেপে থাকা খবর দেখাবে না। অন্তত ৩ অক্ষরের শব্দ লিখুন।", t.onSurfaceVariant)
             .apply { layoutParams = u.lp(bottom = Space.lg) })
         var typed = ""
         val row = u.hbox()
@@ -2409,16 +3065,20 @@ class MainActivity : Activity() {
         row.addView(u.filledButton("যোগ করুন", "plus") {
             val kw = typed.trim()
             if (kw.length < 3) snackbar("অন্তত ৩ অক্ষরের শব্দ লিখুন — ছোট শব্দে সব খবর আটকে যাবে") else {
+                val affected = visible().count {
+                    (it.title + " " + it.summary).lowercase().contains(kw.lowercase())
+                }
                 val set = prefs.blockedKeywords; set.add(kw); prefs.blockedKeywords = set; render()
-                snackbar("‘$kw’ block করা হয়েছে")
+                snackbar("‘$kw’ বন্ধ করা হয়েছে" +
+                    if (affected > 0) " — এখনকার ${bnNum(affected)}টি খবর লুকাবে" else "")
             }
         })
         col.addView(row)
         if (prefs.blockedKeywords.isEmpty()) {
-            col.addView(u.emptyState("key", "কোনো keyword block করা নেই",
-                "যে শব্দের খবর দেখতে চাও না, তা ওপরে লিখে যোগ করো।"))
+            col.addView(u.emptyState("key", "কোনো শব্দ বন্ধ করা নেই",
+                "যে শব্দের খবর দেখতে চান না, তা ওপরে লিখে যোগ করুন।"))
         } else {
-            col.addView(u.sectionHead("Block করা শব্দ"))
+            col.addView(u.sectionHead("বন্ধ করা শব্দ"))
             prefs.blockedKeywords.sorted().forEach { kw ->
                 val r = u.hbox().apply {
                     minimumHeight = dp(56)
@@ -2456,15 +3116,25 @@ class MainActivity : Activity() {
         col.addView(hero)
         val sections = listOf(
             Triple("newspaper", "কীভাবে খবর আসে",
-                "খবরপাতা বাংলাদেশের গুরুত্বপূর্ণ বাংলা খবর এক জায়গায় আনে — জেলা, বিষয় ও পছন্দের পত্রিকা অনুযায়ী সাজিয়ে। আমরা মূল প্রকাশক নই। বাইরের পত্রিকার ক্ষেত্রে headline, সংক্ষিপ্ত summary, পত্রিকার নাম, সময় ও মূল খবরের লিংক দেখানো হয়। পুরো খবর মূল পত্রিকার আসল পাতায়, অ্যাপের ভিতরেই অপরিবর্তিতভাবে পড়া যায়।"),
+                "খবরপাতা বাংলাদেশের গুরুত্বপূর্ণ বাংলা খবর এক জায়গায় আনে — জেলা, বিষয় ও পছন্দের পত্রিকা অনুযায়ী সাজিয়ে। আমরা মূল প্রকাশক নই। বাইরের পত্রিকার ক্ষেত্রে শিরোনাম, সংক্ষিপ্ত সংক্ষেপ, পত্রিকার নাম, সময় ও মূল খবরের লিংক দেখানো হয়। পুরো খবর মূল পত্রিকার আসল পাতায়, অ্যাপের ভিতরেই অপরিবর্তিতভাবে পড়া যায় — সেখানে পত্রিকার নিজের বিজ্ঞাপন ও নিয়মই চলবে।"),
             Triple("text", "নিজের তিন সাইট",
-                "দরকারপাতা, প্রত্নালাপ ও আমদানি রপ্তানির লেখা অ্যাপের native reader-এ পুরো পড়া যায়।"),
-            Triple("info", "Privacy",
-                "Follow, block, bookmark ও পড়ার ইতিহাস এই ফোনেই সংরক্ষিত থাকে। Google login করলে শুধু নাম ও email প্রোফাইলের জন্য ব্যবহার হয়।"),
-            Triple("refresh", "অটো আপডেট",
-                "অ্যাপ খোলা থাকলে সেটিংসের বিরতি অনুযায়ী নতুন খবর নিজে থেকে আসে; ওপর থেকে টেনেও হালনাগাদ করা যায়। নতুন সংস্করণ এলে অ্যাপের ভিতরেই জানানো হয় ও download করে install করা যায়। ছবি default বন্ধ থাকে — সেটিংসে চালু করলেই থাম্বনাইল লোড হয়।"),
-            Triple("block", "Copyright / takedown",
-                "কোনো প্রকাশক আপত্তি জানালে সেই source সঙ্গে সঙ্গে বন্ধ করা হবে। অভিযোগ খবরের পাতা থেকে জানানো যায়।")
+                "দরকারপাতা, প্রত্নালাপ ও আমদানি রপ্তানির লেখা অ্যাপের ভিতরেই পুরো পড়া যায়। বাইরের পত্রিকার পুরো লেখা কপি করা হয় না।"),
+            Triple("zap", "এক নজরে সংক্ষেপ",
+                "‘এক নজরে’ লেখাটি শিরোনাম ও সংক্ষেপ থেকে যন্ত্রে তৈরি। তথ্য কম থাকলে ‘সীমিত তথ্যের ভিত্তিতে’ লেখা থাকে। এটি সম্পাদকীয় মন্তব্য নয় — মূল খবর পড়ে যাচাই করুন।"),
+            Triple("info", "গোপনীয়তা — তথ্য কোথায় থাকে",
+                "অনুসরণ, বন্ধ করা পত্রিকা/শব্দ, সংরক্ষিত খবর ও পড়ার ইতিহাস এই ফোনেই সংরক্ষিত থাকে; আমাদের সার্ভারে পাঠানো হয় না। থিম, ফন্ট ও ছবির পছন্দও ফোনেই থাকে। অ্যাপ মুছে ফেললে এই তথ্য মুছে যাবে।"),
+            Triple("person", "Google দিয়ে প্রবেশ",
+                "প্রবেশ করা বাধ্যতামূলক নয় — অতিথি হিসেবেই সব মূল সুবিধা চলবে। Google দিয়ে প্রবেশ করলে Google/Firebase-এর মাধ্যমে আপনার নাম ও ইমেইল যাচাই হয়ে শুধু প্রোফাইলে দেখানোর জন্য ফোনে থাকে। Google-এর নিজের গোপনীয়তা নীতি তাদের সেবায় প্রযোজ্য। বের হয়ে গেলে নাম ও ইমেইল ফোন থেকে মুছে যায়।"),
+            Triple("globe", "আমাদের সার্ভার (API)",
+                "খবরের তালিকা আনতে অ্যাপ আমাদের সার্ভারে (Cloudflare-এ চলা API) অনুরোধ পাঠায়। এতে আপনার ফোনের IP ঠিকানা ও অনুরোধের সময় সার্ভারের সাধারণ লগে থাকতে পারে, যেমন যেকোনো ওয়েবসাইটে হয়। আপনার অনুসরণ/সংরক্ষণের তালিকা সার্ভারে যায় না।"),
+            Triple("image", "ছবি চালু থাকলে",
+                "ছবি বন্ধ থাকাই স্বাভাবিক অবস্থা। সেটিংসে ছবি চালু করলে খবরের ছোট ছবি সরাসরি মূল প্রকাশকের সার্ভার থেকে লোড হয় — তখন প্রকাশক আপনার IP ঠিকানা ও ছবির অনুরোধ দেখতে পায়, ঠিক তাদের ওয়েবসাইটে গেলে যেমন হয়।"),
+            Triple("key", "মূল পত্রিকার পাতা ও কুকি",
+                "অ্যাপের ভিতরে মূল পত্রিকার পাতা খুললে সেই পত্রিকার ওয়েবসাইট যেমন আছে তেমনই চলে — তাদের কুকি (তৃতীয় পক্ষের কুকিসহ), বিজ্ঞাপন ও ট্র্যাকার তাদের নিজের নিয়মে কাজ করতে পারে। খবরপাতা সেই পাতার ভিতরের তথ্য সংগ্রহ করে না। চাইলে ওপরের বোতামে পাতাটি নিজের ব্রাউজারেও খুলতে পারবেন।"),
+            Triple("refresh", "হালনাগাদ ও অ্যাপ আপডেট",
+                "অ্যাপ খোলা থাকলে সেটিংসের বিরতি অনুযায়ী নতুন খবর নিজে থেকে আসে; ওপর থেকে টেনেও হালনাগাদ করা যায়। নতুন সংস্করণ এলে অ্যাপের ভিতরেই জানানো হয়; আপডেটের ফাইল (APK) GitHub থেকে নামানো হয় এবং বসানোর আগে ফোন আপনার অনুমতি চায়।"),
+            Triple("block", "কপিরাইট ও আপত্তি",
+                "শিরোনাম, সংক্ষেপ ও ছবির কৃতিত্ব মূল প্রকাশকের। কোনো প্রকাশক আপত্তি জানালে সেই পত্রিকা বা খবর সঙ্গে সঙ্গে সরিয়ে/বন্ধ করে দেওয়া হবে। ভুল খবর বা অভিযোগ প্রতিটি খবরের পাতার নিচ থেকে ইমেইলে জানানো যায়।")
         )
         sections.forEach { (icon, title, body) ->
             val card = u.filledCard().apply { layoutParams = u.lp(bottom = Space.md) }
@@ -2472,44 +3142,63 @@ class MainActivity : Activity() {
             head.addView(u.icon(icon, t.primary, 24).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(Space.md) }
             })
-            head.addView(u.titleMedium(title))
+            head.addView(u.titleMedium(title).apply { layoutParams = u.lp(w = 0, weight = 1f) })
             card.addView(head)
             card.addView(u.bodyMedium(body, t.onSurfaceVariant).apply { layoutParams = u.lp(top = Space.sm) })
             col.addView(card)
         }
+        col.addView(u.outlinedButton("অভিযোগ / আপত্তি জানান", "info") {
+            val intent = Intent(Intent.ACTION_SENDTO,
+                Uri.parse("mailto:easinarafat7star@gmail.com?subject=" + Uri.encode("খবরপাতা — অভিযোগ/আপত্তি")))
+            try { startActivity(intent) } catch (e: Exception) { snackbar("ইমেইল অ্যাপ পাওয়া যায়নি") }
+        }.apply { layoutParams = u.lp(top = Space.sm, bottom = Space.md) })
         col.addView(u.bodySmall("সংস্করণ: ${BuildConfig.VERSION_NAME} (${bnNum(BuildConfig.VERSION_CODE)}) · ফন্ট: Bornomala").apply {
             gravity = Gravity.CENTER; layoutParams = u.lp(top = Space.md, bottom = Space.md)
         })
         return col
     }
 
-    // ---------- In-app browser ----------
+    // ---------- In-app browser (audit ২৮) ----------
+    // মূল পত্রিকার আসল পাতা WebView-তে অপরিবর্তিত; চারপাশের আচরণ নিরাপদ ও সৎ:
+    // target=_blank একই WebView-তে, download DownloadManager-এ, HTTP/SSL
+    // error-এ বাংলা পাতা, intent:// সীমাবদ্ধ, third-party cookie বন্ধ,
+    // render-এ WebView পুনর্ব্যবহার (অকারণ reload/destroy নয়)।
     fun domainOf(url: String): String = try {
         Uri.parse(url).host ?: url
     } catch (e: Exception) { url }
+
+    fun browserCurrentUrl(screen: Screen.Browser): String =
+        browserUrl.ifEmpty { screen.url }
 
     fun browserBar(screen: Screen.Browser): LinearLayout {
         val u = ui
         val wrap = u.vbox().apply { setBackgroundColor(t.surface) }
         val bar = u.hbox().apply {
-            setPadding(dp(Space.sm), dp(Space.sm), dp(Space.sm), dp(Space.sm))
-            minimumHeight = dp(64)
+            setPadding(dp(Space.sm) + insetLeft, dp(Space.sm) + insetTop, dp(Space.sm) + insetRight, dp(Space.sm))
+            minimumHeight = dp(64) + insetTop
         }
         bar.addView(u.iconButton("back", t.onSurface, null, "পেছনে") { back() })
         val titles = u.vbox().apply {
             layoutParams = u.lp(w = 0, weight = 1f)
             setPadding(dp(Space.sm), 0, 0, 0)
         }
-        titles.addView(u.titleMedium(screen.sourceName).apply { maxLines = 1 })
-        titles.addView(u.bodySmall(domainOf(webView?.url ?: screen.url)).apply { maxLines = 1 })
+        titles.addView(u.titleMedium(screen.sourceName).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        // navigation-এর পর domain এখানেই হালনাগাদ হয় (updateBrowserUrl) — render লাগে না
+        val domainText = u.bodySmall(domainOf(browserCurrentUrl(screen))).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        browserDomainText = domainText
+        titles.addView(domainText)
         bar.addView(titles)
-        bar.addView(u.iconButton("refresh", t.onSurfaceVariant, null, "আবার load করুন") { webView?.reload() })
+        bar.addView(u.iconButton("refresh", t.onSurfaceVariant, null, "পাতা আবার লোড করুন") {
+            val err = browserError
+            if (err != null) retryBrowser(err.third) else webView?.reload()
+        })
         bar.addView(u.iconButton("share", t.onSurfaceVariant, null, "শেয়ার করুন") {
-            val current = webView?.url ?: screen.url
-            shareText(screen.sourceName, "${screen.sourceName}\n$current")
+            shareText(screen.sourceName, "${screen.sourceName}\n${browserCurrentUrl(screen)}")
         })
         bar.addView(u.iconButton("external", t.onSurfaceVariant, null, "ব্রাউজারে খুলুন") {
-            openExternal(webView?.url ?: screen.url)
+            openExternal(browserCurrentUrl(screen))
         })
         wrap.addView(bar)
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -2524,21 +3213,164 @@ class MainActivity : Activity() {
         return wrap
     }
 
-    fun browserView(screen: Screen.Browser): FrameLayout {
+    /** navigation হলে বর্তমান URL + address bar-এর domain হালনাগাদ (render ছাড়া)। */
+    fun updateBrowserUrl(url: String?) {
+        if (url.isNullOrBlank() || url == "about:blank") return
+        if (url == browserUrl) return
+        browserUrl = url
+        browserDomainText?.text = domainOf(url)
+        scheduleUiStateSave() // process death-এ এই পাতাতেই ফেরত
+    }
+
+    fun buildBrowserErrorBox(): LinearLayout = ui.vbox().apply {
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(dp(Space.xxl), dp(Space.xxxl), dp(Space.xxl), dp(Space.xxxl))
+        visibility = View.GONE
+        layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+        )
+    }
+
+    /** বাংলা error পাতা: কারণ + আবার চেষ্টা / বাইরের ব্রাউজারে খোলা। */
+    fun showBrowserError(title: String, message: String, failedUrl: String) {
+        browserError = Triple(title, message, failedUrl)
+        fillBrowserError(title, message, failedUrl)
+    }
+
+    fun fillBrowserError(title: String, message: String, failedUrl: String) {
+        val box = browserErrorBox ?: return
         val u = ui
-        val container = FrameLayout(this).apply { setBackgroundColor(t.background) }
-        val errorBox = u.vbox().apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(Space.xxl), dp(Space.xxxl), dp(Space.xxl), dp(Space.xxxl))
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
-            )
+        box.removeAllViews()
+        box.addView(u.emptyState("globe", title, message))
+        box.addView(u.filledButton("আবার চেষ্টা করুন", "refresh") {
+            retryBrowser(failedUrl)
+        }.apply { layoutParams = u.lp(top = Space.md) })
+        box.addView(u.outlinedButton("ব্রাউজারে খুলুন", "external") {
+            openExternal(failedUrl.ifEmpty { browserUrl })
+        }.apply { layoutParams = u.lp(top = Space.sm) })
+        webView?.visibility = View.INVISIBLE
+        box.visibility = View.VISIBLE
+    }
+
+    fun hideBrowserError() {
+        browserError = null
+        browserErrorBox?.visibility = View.GONE
+        webView?.visibility = View.VISIBLE
+    }
+
+    fun retryBrowser(failedUrl: String) {
+        hideBrowserError()
+        val wv = webView ?: return
+        val scheme = try { Uri.parse(failedUrl).scheme?.lowercase() } catch (e: Exception) { null }
+        if (scheme == "http" || scheme == "https") wv.loadUrl(failedUrl) else wv.reload()
+    }
+
+    /**
+     * http/https ছাড়া scheme: শুধু নিরাপদ তালিকা বাইরের অ্যাপে যাবে।
+     * intent:// থেকে arbitrary component/extra কখনো নয় — শুধু data URL-এর
+     * scheme যাচাই করে, অথবা browser_fallback_url থাকলে সেটা WebView-তে।
+     */
+    fun handleBrowserScheme(url: String, scheme: String) {
+        when (scheme) {
+            "tel", "mailto", "sms", "smsto", "geo", "market", "whatsapp" -> {
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                catch (e: Exception) { snackbar("এই লিংক খোলার অ্যাপ পাওয়া যায়নি") }
+            }
+            "intent" -> {
+                val parsed = try { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }
+                             catch (e: Exception) { null }
+                val data = parsed?.data
+                val dataScheme = data?.scheme?.lowercase() ?: ""
+                val fallback = parsed?.getStringExtra("browser_fallback_url") ?: ""
+                val fallbackScheme = try { Uri.parse(fallback).scheme?.lowercase() }
+                                     catch (e: Exception) { null }
+                when {
+                    data != null && (dataScheme == "http" || dataScheme == "https") ->
+                        webView?.loadUrl(data.toString())
+                    data != null && dataScheme in
+                        setOf("tel", "mailto", "sms", "smsto", "geo", "market", "whatsapp") -> {
+                        try { startActivity(Intent(Intent.ACTION_VIEW, data)) }
+                        catch (e: Exception) { snackbar("এই লিংক খোলার অ্যাপ পাওয়া যায়নি") }
+                    }
+                    fallbackScheme == "http" || fallbackScheme == "https" ->
+                        webView?.loadUrl(fallback)
+                    else -> snackbar("এই লিংকটি নিরাপত্তার জন্য অ্যাপের ভিতরে খোলা হয়নি")
+                }
+            }
+            else -> snackbar("এই ধরনের লিংক অ্যাপের ভিতরে খোলা যায় না")
         }
+    }
+
+    /**
+     * Download (PDF/ফাইল): http/https হলে DownloadManager দিয়ে নামানো হয়
+     * (অ্যাপের Downloads ফোল্ডারে, cookie/user-agentসহ); blob/data হলে সৎ
+     * বার্তা + ব্রাউজারে খোলার সুযোগ — নীরব ব্যর্থতা নয়।
+     */
+    fun handleBrowserDownload(
+        url: String, userAgent: String?, contentDisposition: String?,
+        mimeType: String?, contentLength: Long
+    ) {
+        val scheme = try { Uri.parse(url).scheme?.lowercase() } catch (e: Exception) { null }
+        if (scheme != "http" && scheme != "https") {
+            snackbar(
+                "এই ফাইল অ্যাপের ভিতরে ডাউনলোড করা যায় না — ব্রাউজারে খুলে চেষ্টা করুন",
+                "ব্রাউজারে খুলুন"
+            ) { openExternal(browserUrl) }
+            return
+        }
+        try {
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                .replace(Regex("[/\\\\]"), "_").ifBlank { "download" }
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                setTitle(fileName)
+                setDescription("খবরপাতা থেকে ডাউনলোড")
+                if (!mimeType.isNullOrBlank()) setMimeType(mimeType)
+                setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalFilesDir(
+                    this@MainActivity, Environment.DIRECTORY_DOWNLOADS, fileName)
+                if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                CookieManager.getInstance().getCookie(url)?.let {
+                    addRequestHeader("Cookie", it)
+                }
+            }
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            snackbar("ডাউনলোড শুরু হয়েছে: $fileName")
+        } catch (e: Exception) {
+            snackbar("ডাউনলোড শুরু করা যায়নি — ব্রাউজারে খুলে চেষ্টা করুন", "ব্রাউজারে খুলুন") {
+                openExternal(url)
+            }
+        }
+    }
+
+    fun browserView(screen: Screen.Browser): FrameLayout {
+        val container = FrameLayout(this).apply { setBackgroundColor(t.background) }
+        val existing = webView
+        if (existing != null && browserScreenUrl == screen.url) {
+            // render আবার হলেও (bar-এর মাপ, insets, থিম) একই WebView — reload নয়
+            (existing.parent as? ViewGroup)?.removeView(existing)
+            container.addView(existing)
+            val errBox = browserErrorBox ?: buildBrowserErrorBox().also { browserErrorBox = it }
+            (errBox.parent as? ViewGroup)?.removeView(errBox)
+            container.addView(errBox)
+            val err = browserError
+            if (err != null) fillBrowserError(err.first, err.second, err.third)
+            else { errBox.visibility = View.GONE; existing.visibility = View.VISIBLE }
+            return container
+        }
+        if (existing != null) destroyWebView() // অন্য পাতার পুরোনো WebView ফেলে দেওয়া
+
+        val errorBox = buildBrowserErrorBox()
+        browserErrorBox = errorBox
+        browserError = null
+        browserScreenUrl = screen.url
+        browserUrl = screen.url
         val wv = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
+            contentDescription = "মূল পত্রিকার পাতা: ${screen.sourceName}"
             settings.apply {
                 javaScriptEnabled = true // পত্রিকার পাতার জন্য দরকার
                 domStorageEnabled = true
@@ -2554,8 +3386,22 @@ class MainActivity : Activity() {
                 loadWithOverviewMode = true
                 useWideViewPort = true
                 cacheMode = WebSettings.LOAD_DEFAULT
+                // target=_blank / window.open একই WebView-তে (onCreateWindow);
+                // নিজে থেকে popup খোলা বন্ধ — বিজ্ঞাপনের popup আটকায়
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = false
+                setGeolocationEnabled(false)
+                safeBrowsingEnabled = true
             }
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            // Third-party cookie বন্ধ: খবর পড়তে cross-site tracking লাগে না।
+            // First-party cookie চালু থাকে, তাই পত্রিকার নিজের login/paywall
+            // চলবে; embedded মন্তব্য/social widget-এ login নাও চলতে পারে —
+            // গোপনীয়তার পক্ষে এই সিদ্ধান্ত।
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+            setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
+                handleBrowserDownload(url, userAgent, contentDisposition, mimeType, contentLength)
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     val bar = root.findViewWithTag<ProgressBar>("browserProgress")
@@ -2564,6 +3410,53 @@ class MainActivity : Activity() {
                         bar.visibility = if (newProgress >= 100) View.INVISIBLE else View.VISIBLE
                     }
                 }
+
+                /**
+                 * target=_blank / window.open: নতুন window নয় — লিংকটা ধরে
+                 * একই WebView-তে খোলা হয়, অস্থায়ী WebView সঙ্গে সঙ্গে ধ্বংস।
+                 */
+                override fun onCreateWindow(
+                    view: WebView?, isDialog: Boolean, isUserGesture: Boolean,
+                    resultMsg: android.os.Message?
+                ): Boolean {
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport
+                        ?: return false
+                    val popup = WebView(this@MainActivity)
+                    var handled = false
+                    fun intercept(url: String?) {
+                        if (handled || url.isNullOrBlank() || url == "about:blank") return
+                        handled = true
+                        val scheme = try { Uri.parse(url).scheme?.lowercase() }
+                                     catch (e: Exception) { null }
+                        when (scheme) {
+                            "http", "https" -> webView?.loadUrl(url)
+                            null -> { }
+                            else -> handleBrowserScheme(url, scheme)
+                        }
+                        popup.stopLoading()
+                        popup.webViewClient = WebViewClient()
+                        popup.destroy()
+                    }
+                    popup.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView?, request: WebResourceRequest?
+                        ): Boolean {
+                            intercept(request?.url?.toString())
+                            return true
+                        }
+
+                        override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                            intercept(url)
+                        }
+                    }
+                    // কোনো navigation-ই না হলে অস্থায়ী WebView ঝুলে থাকবে না
+                    handler.postDelayed({
+                        if (!handled) { handled = true; popup.destroy() }
+                    }, 10_000)
+                    transport.webView = popup
+                    resultMsg.sendToTarget()
+                    return true
+                }
             }
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -2571,41 +3464,71 @@ class MainActivity : Activity() {
                     val scheme = request.url.scheme?.lowercase() ?: ""
                     return when (scheme) {
                         "http", "https" -> false // WebView-তেই খুলবে
-                        "tel", "mailto", "sms", "smsto", "geo", "market", "intent", "whatsapp" -> {
-                            try {
-                                val intent = if (scheme == "intent") Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
-                                             else Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                startActivity(intent)
-                            } catch (e: Exception) {
-                                snackbar("এই link খোলার অ্যাপ পাওয়া যায়নি")
-                            }
+                        else -> {
+                            // file/content/javascript/data ইত্যাদি আটকানো;
+                            // নিরাপদ scheme বাইরে, intent:// সীমাবদ্ধ পথে
+                            if (request.isForMainFrame) handleBrowserScheme(url, scheme)
                             true
                         }
-                        else -> true // file/content/javascript/data ইত্যাদি আটকানো
                     }
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    errorBox.visibility = View.GONE
-                    view?.visibility = View.VISIBLE
+                    hideBrowserError()
+                    updateBrowserUrl(url)
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    updateBrowserUrl(url)
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    updateBrowserUrl(url)
+                    root.findViewWithTag<ProgressBar>("browserProgress")?.visibility =
+                        View.INVISIBLE
                 }
 
                 override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                     if (request?.isForMainFrame == true) {
-                        view?.visibility = View.INVISIBLE
-                        errorBox.removeAllViews()
-                        errorBox.addView(u.emptyState("globe", "পাতাটি load হয়নি",
-                            "নেটওয়ার্ক বা পত্রিকার সাইটে সমস্যা হতে পারে। আবার চেষ্টা করুন, অথবা ব্রাউজারে খুলুন।"))
-                        errorBox.addView(u.filledButton("আবার চেষ্টা করুন", "refresh") {
-                            errorBox.visibility = View.GONE
-                            view?.visibility = View.VISIBLE
-                            view?.reload()
-                        }.apply { layoutParams = u.lp(top = Space.md) })
-                        errorBox.addView(u.outlinedButton("ব্রাউজারে খুলুন", "external") {
-                            openExternal(view?.url ?: screen.url)
-                        }.apply { layoutParams = u.lp(top = Space.sm) })
-                        errorBox.visibility = View.VISIBLE
+                        showBrowserError(
+                            "পাতাটি লোড হয়নি",
+                            "নেটওয়ার্ক বা পত্রিকার সাইটে সমস্যা হতে পারে। আবার চেষ্টা করুন, অথবা ব্রাউজারে খুলুন।",
+                            request.url?.toString() ?: browserUrl
+                        )
                     }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?, request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    if (request?.isForMainFrame != true) return
+                    val code = errorResponse?.statusCode ?: 0
+                    val bnCode = if (code > 0) " (${bnNum(code)})" else ""
+                    val (title, message) = when (code) {
+                        404 -> "পাতাটি পাওয়া যায়নি$bnCode" to
+                            "খবরটি সরিয়ে ফেলা হয়ে থাকতে পারে, অথবা লিংক বদলে গেছে। আবার চেষ্টা করুন, অথবা ব্রাউজারে খুলুন।"
+                        401, 403 -> "পাতাটিতে প্রবেশে বাধা$bnCode" to
+                            "পত্রিকার সাইট অ্যাপের ভিতরে পাতাটি খুলতে দিচ্ছে না, অথবা login লাগতে পারে। ব্রাউজারে খুলে দেখুন।"
+                        in 500..599 -> "পত্রিকার সার্ভারে সমস্যা$bnCode" to
+                            "সাইটটির দিক থেকে সমস্যা হচ্ছে। কিছুক্ষণ পরে আবার চেষ্টা করুন, অথবা ব্রাউজারে খুলুন।"
+                        else -> "পাতাটি লোড হয়নি$bnCode" to
+                            "পত্রিকার সাইট ঠিকমতো উত্তর দেয়নি। আবার চেষ্টা করুন, অথবা ব্রাউজারে খুলুন।"
+                    }
+                    showBrowserError(title, message, request.url?.toString() ?: browserUrl)
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?, handler: SslErrorHandler?, error: SslError?
+                ) {
+                    // সার্টিফিকেটের সমস্যায় কখনো এগিয়ে যাওয়া নয় (proceed নয়)
+                    handler?.cancel()
+                    showBrowserError(
+                        "নিরাপত্তা সার্টিফিকেটে সমস্যা",
+                        "এই পাতার নিরাপত্তা যাচাই করা যায়নি, তাই অ্যাপের ভিতরে খোলা হয়নি। " +
+                            "ব্রাউজারে খুললে সেখানেও সতর্কবার্তা আসতে পারে — নিশ্চিত না হলে এগিয়ে যাবেন না।",
+                        error?.url ?: browserUrl
+                    )
                 }
             }
         }

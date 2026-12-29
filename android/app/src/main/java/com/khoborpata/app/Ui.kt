@@ -17,10 +17,12 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.util.TypedValue
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.text.BreakIterator
 
 /**
  * Material 3 component স্তর — কোনো AndroidX/Material dependency ছাড়া,
@@ -197,6 +199,44 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
         includeFontPadding = true // Bornomala-র মাত্রা/কার যাতে কাটা না পড়ে
     }
 
+    /** TalkBack-এ বোতাম হিসেবে শোনাবে + নির্বাচিত অবস্থা জানাবে। */
+    fun markButton(view: View, desc: String, selected: Boolean = false) {
+        view.contentDescription = desc
+        view.isSelected = selected
+        if (Build.VERSION.SDK_INT >= 30) view.stateDescription = if (selected) "নির্বাচিত" else null
+        view.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = "android.widget.Button"
+                info.isSelected = selected
+            }
+        }
+    }
+
+    /**
+     * নামের আদ্যক্ষর — grapheme cluster ধরে (যুক্তাক্ষর/কার ভাঙবে না),
+     * শুরুতে emoji/চিহ্ন থাকলে প্রথম অক্ষর/সংখ্যাটাই নেওয়া হয়।
+     */
+    fun initialOf(name: String): String {
+        val clean = name.trim()
+        if (clean.isEmpty()) return "খ"
+        val it = BreakIterator.getCharacterInstance()
+        it.setText(clean)
+        var start = it.first(); var end = it.next()
+        var fallback = ""
+        while (end != BreakIterator.DONE) {
+            val cluster = clean.substring(start, end)
+            val first = cluster.firstOrNull()
+            if (first != null && (first.isLetter() || first.isDigit())) {
+                if (fallback.isEmpty()) fallback = cluster
+                // Latin সংক্ষেপ (TBS) হলে প্রথম অক্ষরই; বাংলা হলে পুরো cluster
+                return cluster.uppercase()
+            }
+            start = end; end = it.next()
+        }
+        return if (fallback.isNotEmpty()) fallback.uppercase() else "খ"
+    }
+
     fun headlineLarge(s: String, color: Int = t.onSurface) = text(s, Type.headlineLarge, color, Typeface.BOLD, 1.35f)
     fun headlineMedium(s: String, color: Int = t.onSurface) = text(s, Type.headlineMedium, color, Typeface.BOLD, 1.38f)
     fun titleLarge(s: String, color: Int = t.onSurface) = text(s, Type.titleLarge, color, Typeface.BOLD, 1.42f)
@@ -241,22 +281,24 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
     }
 
     // ---------- আইকন ----------
+    /** আইকন সাজসজ্জা — বাংলা বর্ণনা থাকে ধারক বোতাম/সারিতে (ইংরেজি নাম নয়)। */
     fun icon(name: String, color: Int = t.onSurfaceVariant, sizeDp: Int = 24): IconView =
         IconView(ctx, name, color).apply {
             layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
-            contentDescription = name
+            contentDescription = null
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
     /** 48dp touch target-সহ আইকন বোতাম। */
     fun iconButton(
         name: String, color: Int = t.onSurfaceVariant, container: Int? = null,
-        desc: String, onClick: () -> Unit
+        desc: String, selected: Boolean = false, onClick: () -> Unit
     ): FrameLayout = FrameLayout(ctx).apply {
         layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         background = if (container != null) rippleCircle(container, color)
                      else rippleCircle(Color.TRANSPARENT, color)
         isClickable = true; isFocusable = true
-        contentDescription = desc
+        markButton(this, desc, selected)
         addView(icon(name, color, 24).apply {
             layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
         })
@@ -273,13 +315,18 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
                 else cardBackground(fill, Shape.full, stroke, fg)
             if (fill != Color.TRANSPARENT) applySoftShadow(this, 2f)
             isClickable = true; isFocusable = true
+            markButton(this, label)
             setOnClickListener { onClick() }
         }
         addPressFeedback(row)
         if (iconName != null) row.addView(icon(iconName, fg, 20).apply {
             layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(8) }
         })
-        row.addView(labelLarge(label, fg).apply { gravity = Gravity.CENTER })
+        row.addView(labelLarge(label, fg).apply {
+            gravity = Gravity.CENTER; maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
         return row
     }
 
@@ -315,16 +362,17 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
     }
 
     // ---------- chip ----------
-    /** Filter chip: height 40, pill; নির্বাচিত হলে primaryContainer + check। */
+    /** Filter chip: অন্তত 48dp touch target, pill; নির্বাচিত হলে primaryContainer + check। */
     fun filterChip(label: String, selected: Boolean, onClick: () -> Unit): LinearLayout {
         val fg = if (selected) t.onPrimaryContainer else t.onSurfaceVariant
         val row = hbox().apply {
             gravity = Gravity.CENTER
-            minimumHeight = dp(40)
+            minimumHeight = dp(48)
             setPadding(dp(if (selected) 12 else 16), dp(6), dp(16), dp(6))
             background = if (selected) cardBackground(t.primaryContainer, Shape.full, t.outlineVariant, t.onPrimaryContainer)
                          else rippleBg(Color.TRANSPARENT, Shape.full, t.primary, t.outline)
             isClickable = true; isFocusable = true
+            markButton(this, label + if (selected) " (নির্বাচিত)" else "", selected)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(8); bottomMargin = dp(8) }
@@ -334,7 +382,10 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
         if (selected) row.addView(icon("check", fg, 18).apply {
             layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
         })
-        row.addView(labelLarge(label, fg))
+        row.addView(labelLarge(label, fg).apply {
+            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
         return row
     }
 
@@ -357,18 +408,26 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(8) }
         }
-        row.addView(text(sourceName.take(1), Type.labelMedium, t.onPrimary, Typeface.BOLD).apply {
+        row.addView(text(initialOf(sourceName), Type.labelMedium, t.onPrimary, Typeface.BOLD).apply {
             gravity = Gravity.CENTER
+            // বাক্স স্থির dp — বড় ফন্টেও আদ্যক্ষর বাক্স ছাড়াবে না
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             background = circle(accent)
             layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(7) }
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         })
-        row.addView(labelMedium(sourceName, t.onSurface))
+        row.addView(labelMedium(sourceName, t.onSurface).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         return row
     }
 
     /** লোগো মার্ক: primary গোলাকার বর্গে "খ" */
     fun logoMark(sizeDp: Int = 40): TextView = text("খ", sizeDp * 0.52f, t.onPrimary, Typeface.BOLD, 1.15f).apply {
         gravity = Gravity.CENTER
+        // বাক্স স্থির dp — fontScale বাড়লেও "খ" বাক্সের বাইরে যাবে না
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp * 0.52f)
+        contentDescription = "খবরপাতা লোগো"
         background = gradientShape(
             blendColor(t.primary, t.surface, 0.22f),
             blendColor(t.primary, t.onPrimaryContainer, 0.25f), Shape.sm)
@@ -383,7 +442,10 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
             background = gradientShape(blendColor(t.primary, t.surface, 0.2f), t.primary, Shape.full)
             layoutParams = LinearLayout.LayoutParams(dp(4), dp(24)).apply { marginEnd = dp(Space.md) }
         })
-        row.addView(titleLarge(title).apply { layoutParams = lp(w = 0, weight = 1f) })
+        row.addView(titleLarge(title).apply {
+            layoutParams = lp(w = 0, weight = 1f); maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         if (action != null && onAction != null) {
             row.addView(textButton(action, "chevron", t.primary, onAction))
         }
@@ -432,6 +494,7 @@ class Ui(val ctx: Context, val t: ColorTokens, val fontScale: Float) {
      */
     fun skeletonCard(hero: Boolean = false): LinearLayout {
         val card = vbox(Space.lg).apply {
+            contentDescription = "খবর লোড হচ্ছে"
             background = cardBackground(t.surface, Shape.lg, t.outlineVariant, null)
             applySoftShadow(this, 1.5f)
             layoutParams = lp(bottom = Space.md)
@@ -487,7 +550,17 @@ class PullRefreshLayout(ctx: Context, private val ui: Ui) : FrameLayout(ctx) {
     var refreshing: Boolean = false
         private set
     private var startY = 0f
+    private var startX = 0f
     private var pulling = false
+    private var gestureRejected = false // আড়াআড়ি gesture: এই টানে pull নয়
+    /** App bar-এর প্রকৃত উচ্চতা (px) — indicator এর নিচেই দেখা যাবে। */
+    var topInsetPx: Int = 0
+        set(value) {
+            field = value
+            if (!refreshing && !pulling) indicator.translationY = hiddenY()
+        }
+    private fun hiddenY(): Float = (topInsetPx - ui.dp(56)).toFloat()
+    private fun shownY(): Float = (topInsetPx + ui.dp(8)).toFloat()
     private val thresholdPx = ui.dp(72).toFloat()
     private val indicator: LinearLayout
     private val indicatorText: TextView
@@ -509,9 +582,11 @@ class PullRefreshLayout(ctx: Context, private val ui: Ui) : FrameLayout(ctx) {
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply { topMargin = ui.dp(Space.sm) }
+            )
             alpha = 0f
-            translationY = -ui.dp(56).toFloat()
+            translationY = hiddenY()
+            contentDescription = "খবর হালনাগাদ"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         indicator.addView(spinner)
         indicator.addView(indicatorText)
@@ -529,9 +604,10 @@ class PullRefreshLayout(ctx: Context, private val ui: Ui) : FrameLayout(ctx) {
         indicatorText.text = if (value) "খবর হালনাগাদ হচ্ছে…" else "টেনে ছাড়ুন — খবর হালনাগাদ হবে"
         if (value) {
             indicator.alpha = 1f
-            indicator.animate().translationY(ui.dp(8).toFloat()).setDuration(160).start()
+            indicator.announceForAccessibility("খবর হালনাগাদ হচ্ছে")
+            indicator.animate().translationY(shownY()).setDuration(160).start()
         } else {
-            indicator.animate().alpha(0f).translationY(-ui.dp(56).toFloat()).setDuration(200).start()
+            indicator.animate().alpha(0f).translationY(hiddenY()).setDuration(200).start()
         }
     }
 
@@ -542,14 +618,22 @@ class PullRefreshLayout(ctx: Context, private val ui: Ui) : FrameLayout(ctx) {
         if (refreshing) return false
         val child = scrollChild() ?: return false
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> { startY = event.y; pulling = false }
+            MotionEvent.ACTION_DOWN -> { startY = event.y; startX = event.x; pulling = false; gestureRejected = false }
             MotionEvent.ACTION_MOVE -> {
+                if (gestureRejected) return false
                 val dy = event.y - startY
-                if (!child.canScrollVertically(-1) && dy > ui.dp(12)) {
+                val dx = event.x - startX
+                // আড়াআড়ি টান (slider/chip) কখনো pull হিসেবে ধরা হবে না
+                if (kotlin.math.abs(dx) > ui.dp(12) && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                    gestureRejected = true
+                    return false
+                }
+                if (!child.canScrollVertically(-1) && dy > ui.dp(12) && dy > kotlin.math.abs(dx) * 1.5f) {
                     pulling = true
                     return true
                 }
             }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { gestureRejected = false }
         }
         return false
     }
@@ -561,7 +645,7 @@ class PullRefreshLayout(ctx: Context, private val ui: Ui) : FrameLayout(ctx) {
                 val dy = (event.y - startY).coerceAtLeast(0f)
                 val resisted = dy * 0.45f
                 indicator.alpha = (resisted / thresholdPx).coerceIn(0f, 1f)
-                indicator.translationY = -ui.dp(56) + resisted.coerceAtMost(thresholdPx + ui.dp(24))
+                indicator.translationY = hiddenY() + resisted.coerceAtMost(thresholdPx + ui.dp(24))
                 indicatorText.text = if (resisted >= thresholdPx) "ছাড়ুন — হালনাগাদ হবে"
                                      else "টেনে ছাড়ুন — খবর হালনাগাদ হবে"
                 return true
@@ -573,7 +657,7 @@ class PullRefreshLayout(ctx: Context, private val ui: Ui) : FrameLayout(ctx) {
                     setRefreshing(true)
                     onRefresh?.invoke()
                 } else {
-                    indicator.animate().alpha(0f).translationY(-ui.dp(56).toFloat()).setDuration(180).start()
+                    indicator.animate().alpha(0f).translationY(hiddenY()).setDuration(180).start()
                 }
                 return true
             }
@@ -587,17 +671,35 @@ class MaterialSwitch(ctx: Context, private val t: ColorTokens, initial: Boolean)
     var checked: Boolean = initial
         private set
     var onChange: ((Boolean) -> Unit)? = null
+    /** TalkBack লেবেল (যেমন "ছবি দেখান") — অবস্থাসহ শোনাবে। */
+    var switchLabel: String = "সুইচ"
+        set(value) { field = value; updateDescription() }
     private var thumbPos = if (initial) 1f else 0f
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     init {
         isClickable = true; isFocusable = true
-        contentDescription = "switch"
-        setOnClickListener {
-            checked = !checked
-            animateThumb()
-            onChange?.invoke(checked)
-        }
+        updateDescription()
+    }
+
+    private fun updateDescription() {
+        contentDescription = "$switchLabel: " + if (checked) "চালু" else "বন্ধ"
+        if (Build.VERSION.SDK_INT >= 30) stateDescription = if (checked) "চালু" else "বন্ধ"
+    }
+
+    override fun performClick(): Boolean {
+        checked = !checked
+        updateDescription()
+        animateThumb()
+        onChange?.invoke(checked)
+        return super.performClick()
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.Switch"
+        info.isCheckable = true
+        info.isChecked = checked
     }
 
     private fun animateThumb() {
