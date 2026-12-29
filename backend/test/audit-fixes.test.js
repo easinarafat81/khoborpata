@@ -311,7 +311,7 @@ test("#২ /api/latest district+category+source filter, limit সর্বোচ
 });
 
 // ---------- #৯ version ----------
-test("#৯ backend v1.4.0; default manifest প্রকাশিত অ্যাপ v1.3.0/code 5", () => {
+test("#৯ backend v1.5.0; default manifest প্রকাশিত অ্যাপ v1.3.0/code 5", () => {
   // Manifest default = শেষ প্রকাশিত অ্যাপ; নতুন APK প্রকাশের সময়
   // admin API দিয়ে আসল versionCode/apkUrl বসবে (বানানো update নয়)
   assert.equal(DEFAULT_APP_UPDATE.versionCode, 5);
@@ -320,7 +320,7 @@ test("#৯ backend v1.4.0; default manifest প্রকাশিত অ্য�
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   assert.ok(!readme.includes("Deploy এখনো হয়নি"));
   assert.ok(!readme.includes("0.1.0-mvp"));
-  assert.match(readme, /Backend \(v1\.4\.0\)/);
+  assert.match(readme, /Backend \(v1\.5\.0\)/);
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(pkg.version, "1.4.0");
+  assert.equal(pkg.version, "1.5.0");
 });

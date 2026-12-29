@@ -6,7 +6,8 @@
 import { CATEGORIES, CATEGORY_IDS, DEFAULT_APP_UPDATE, DISTRICTS, normalizeAppUpdate } from "./config.js";
 import { clusterComparison, compareStoriesDesc, mapCategory, toDhakaISO } from "./normalize.js";
 import {
-  AI_MAX_CALLS_PER_RUN, ensureClusterSummary, ensureStorySummary,
+  AI_MAX_CALLS_PER_DAY, AI_MAX_CALLS_PER_RUN, aiCallDayKey,
+  enrichStorySummary, ensureClusterSummary, ensureStorySummary,
   storySummaryHash, summarizeCluster, summarizeStorySmart,
 } from "./summary.js";
 import { ADMIN_HTML } from "./admin-page.js";
@@ -258,14 +259,15 @@ export function isLightRequest(request) {
   return !PUBLIC_GET_ROUTES.some((re) => re.test(path));
 }
 
-export function publicStory(s, { full = false } = {}) {
+export function publicStory(s, { full = false, cluster = null, byId = null } = {}) {
   return {
     id: s.id, sourceId: s.sourceId, sourceName: s.sourceName, title: s.title,
     summary: s.summary || "", imageUrl: s.imageUrl || null, url: s.url,
     publishedAt: s.publishedAt, category: s.category, district: s.district || null,
     own: !!s.own,
     // autoSummary: {text, bullets[], limited, method} — পুরোনো state-এ না থাকলে এখানেই তৈরি
-    autoSummary: ensureStorySummary(s),
+    // summary-হীন/পাতলা খবরে cluster যৌথ তথ্য মেশানো (v1.5.0)
+    autoSummary: cluster && byId ? enrichStorySummary(s, cluster, byId) : ensureStorySummary(s),
     // বাইরের খবরে bodyText সবসময় null; নিজের লেখা শুধু story detail-এ পুরো
     bodyText: s.own && full ? s.bodyText || null : null,
   };
@@ -274,7 +276,7 @@ export function publicStory(s, { full = false } = {}) {
 // Home feed-এর হালকা story: ধীর নেটে (2.5KB/s) পুরো summary/autoSummary
 // পাঠালে timeout হয়। কার্ডের জন্য যতটুকু লাগে ততটুকুই; পুরো লেখা
 // /api/story/:id-তে। bodyText home-এ কখনো নয়।
-export function slimStory(s) {
+export function slimStory(s, cluster = null, byId = null) {
   // বাক্যের সীমানায় কাটা: home payload-এ অর্ধেক বাক্য + "…" গেলে
   // অ্যাপে সামারি অসম্পূর্ণ/ভুল দেখায়। সীমার মধ্যে যতগুলো সম্পূর্ণ
   // বাক্য ধরে ততগুলো; প্রথম বাক্যটাই সীমার বড় হলে সেটা পুরোটাই
@@ -294,16 +296,17 @@ export function slimStory(s) {
     const lastSpace = head.lastIndexOf(" ");
     return (lastSpace > n * 0.6 ? head.slice(0, lastSpace) : head).trimEnd() + "…";
   };
-  const a = ensureStorySummary(s);
+  const a = cluster && byId ? enrichStorySummary(s, cluster, byId) : ensureStorySummary(s);
   return {
     id: s.id, sourceId: s.sourceId, sourceName: s.sourceName, title: s.title,
     summary: cut(s.summary, 180), imageUrl: s.imageUrl || null, url: s.url,
     publishedAt: s.publishedAt, category: s.category, district: s.district || null,
     own: !!s.own,
     autoSummary: a ? {
-      text: cut(a.text, 360),
-      bullets: (a.bullets || []).slice(0, 3).map((b) => cut(b, 180)),
+      text: cut(a.text, 420),
+      bullets: (a.bullets || []).slice(0, 4).map((b) => cut(b, 200)),
       limited: !!a.limited, method: a.method || "extractive",
+      ...(a.jointSources ? { jointSources: a.jointSources } : {}),
     } : null,
     bodyText: null,
   };
@@ -425,10 +428,13 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
   const visible = () => {
     if (!visibleCache) {
       const stories = visibleStories(state);
+      const clusters = visibleClusters(state, stories);
+      const clusterByStory = new Map();
+      for (const c of clusters) for (const id of c.storyIds) clusterByStory.set(id, c);
       visibleCache = {
         stories,
         byId: new Map(stories.map((x) => [x.id, x])),
-        clusters: visibleClusters(state, stories),
+        clusters, clusterByStory,
       };
     }
     return visibleCache;
@@ -502,7 +508,7 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
       // দেবে কিনা নিজে বিচার করতে পারবে
       breakingPinned: !!(pinned && breaking && pinned.id === breaking.id),
       stories: [...union.values()].sort(compareStoriesDesc)
-        .map((s) => slimStory(s)),
+        .map((s) => slimStory(s, visible().clusterByStory.get(s.id), byId)),
       clusters: homeClusters.map((c) => ({
         id: c.id, title: c.title, storyIds: c.storyIds, firstAt: c.firstAt, latestAt: c.latestAt,
         sourceCount: c.sourceCount,
@@ -535,7 +541,7 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
       configVersion: state.configVersion,
       ...pageFields(page),
       filters: { source: source || null, district, category: category || null },
-      stories: page.items.map((s) => publicStory(s)),
+      stories: page.items.map((s) => publicStory(s, { cluster: visible().clusterByStory.get(s.id), byId: visible().byId })),
     });
   }
 
@@ -548,7 +554,7 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
     return jsonWithEtag(request, {
       category: { ...CATEGORIES.find((c) => c.id === catMatch[1]), count: list.length },
       ...pageFields(page),
-      stories: page.items.map((s) => publicStory(s)),
+      stories: page.items.map((s) => publicStory(s, { cluster: visible().clusterByStory.get(s.id), byId: visible().byId })),
     });
   }
 
@@ -558,12 +564,24 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
     const s = byId.get(storyMatch[1]);
     if (!s) return json({ error: "story-not-found" }, 404);
     const cluster = clusters.find((c) => c.storyIds.includes(s.id));
+    const sameIds = new Set(cluster ? cluster.storyIds : []);
+    // সম্পর্কিত: একই জেলা আগে, তারপর একই বিভাগ; cluster সদস্য বাদ
+    const related = visible().stories
+      .filter((x) => x.id !== s.id && !sameIds.has(x.id) &&
+        ((s.district && x.district === s.district) || x.category === s.category))
+      .sort((a, b) => ((b.district === s.district) - (a.district === s.district)) ||
+        compareStoriesDesc(a, b))
+      .slice(0, 5);
     return jsonWithEtag(request, {
-      story: publicStory(s, { full: true }),
+      story: publicStory(s, { full: true, cluster, byId }),
       clusterId: cluster ? cluster.id : null,
+      clusterSummary: cluster ? ensureClusterSummary(cluster, byId) : null,
       sameEvent: cluster
-        ? cluster.storyIds.filter((id) => id !== s.id).map((id) => publicStory(byId.get(id)))
+        ? cluster.storyIds.filter((id) => id !== s.id)
+            .map((id) => publicStory(byId.get(id), { cluster, byId }))
         : [],
+      related: related.map((x) => publicStory(x,
+        { cluster: visible().clusterByStory.get(x.id), byId })),
     });
   }
 
@@ -599,7 +617,7 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
     if (error) return json({ error }, 400);
     return jsonWithEtag(request, {
       q, ...pageFields(page),
-      stories: page.items.map((s) => publicStory(s)),
+      stories: page.items.map((s) => publicStory(s, { cluster: visible().clusterByStory.get(s.id), byId: visible().byId })),
     });
   }
 
@@ -760,7 +778,13 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
     // all-এ AI call সর্বোচ্চ AI_MAX_CALLS_PER_RUN, বাকি extractive।
     if (path === "/api/admin/summary/regenerate") {
       const allById = new Map(state.stories.map((s) => [s.id, s]));
-      let aiBudget = state.aiSummary && env.AI ? AI_MAX_CALLS_PER_RUN : 0;
+      const aiDay = aiCallDayKey().slice(9);
+      const aiUsedToday = state.aiCalls && state.aiCalls.day === aiDay ? state.aiCalls.count : 0;
+      let aiBudget = state.aiSummary && env.AI
+        ? Math.min(AI_MAX_CALLS_PER_RUN, Math.max(0, AI_MAX_CALLS_PER_DAY - aiUsedToday)) : 0;
+      const aiBudgetStart = aiBudget;
+      const aiCallsChange = () => aiBudgetStart - aiBudget > 0
+        ? { day: aiDay, count: aiUsedToday + (aiBudgetStart - aiBudget) } : null;
       const regenStory = async (s) => {
         if (aiBudget > 0 && !(s.autoSummary && s.autoSummary.limited)) {
           aiBudget--;
@@ -776,7 +800,7 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
         const s = allById.get(body.storyId);
         if (!s) return adminJson({ error: "story-not-found" }, 404);
         const method = await regenStory(s);
-        return bump({ type: "summary-regenerate", storyIds: [s.id], clusterIds: [],
+        return bump({ type: "summary-regenerate", storyIds: [s.id], clusterIds: [], aiCalls: aiCallsChange(),
           extra: { storyId: s.id, method, autoSummary: s.autoSummary } });
       }
       if (body.clusterId) {
@@ -795,7 +819,7 @@ async function handleRequestInner(request, state, env = {}, store = { persist: a
         const methods = { extractive: 0, "workers-ai": 0 };
         for (const s of targets) methods[await regenStory(s)]++;
         for (const c of state.clusters) c.autoSummary = summarizeCluster(c, allById);
-        return bump({ type: "summary-regenerate",
+        return bump({ type: "summary-regenerate", aiCalls: aiCallsChange(),
           storyIds: targets.map((s) => s.id),
           clusterIds: state.clusters.map((c) => c.id),
           extra: { stories: targets.length, totalStories: state.stories.length,

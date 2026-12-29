@@ -890,7 +890,9 @@ class MainActivity : Activity() {
                 val topPad = if (isOnboarding) insetTop
                     else if (measuredAppBarPx > 0) measuredAppBarPx + dp(Space.sm) else dp(68) + insetTop
                 val bottomPad = if (isOnboarding) insetBottom + dp(96)
-                    else if (measuredNavPx > 0) measuredNavPx + dp(Space.md) else dp(100) + insetBottom
+                    else (if (measuredNavPx > 0) measuredNavPx + dp(Space.md) else dp(100) + insetBottom) +
+                        // আর্টিকেলে sticky action bar-এর জায়গা
+                        if (screen is Screen.Article) dp(64) else 0
                 setPadding(insetLeft, topPad, insetRight, bottomPad)
                 clipToPadding = false
                 setOnScrollChangeListener { _, _, scrollY, _, _ -> onContentScrolled(scrollY) }
@@ -954,6 +956,20 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         }) }
+        // আর্টিকেলে sticky action bar: সংরক্ষণ/শেয়ার/তুলনা সবসময় নাগালে,
+        // bottom nav-এর ঠিক ওপরে (v1.5.0)
+        if (screen is Screen.Article) {
+            story(screen.storyId)?.let { st ->
+                val bar = articleActionBar(st)
+                shell.addView(bar.apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM).apply {
+                        bottomMargin = if (measuredNavPx > 0) measuredNavPx else dp(76) + insetBottom
+                    }
+                })
+            }
+        }
         // bar মেপে padding ঠিক করা: প্রথম মাপ/বড় বদলে একবার re-render (loop নয়)
         topBarView?.post {
             val h = topBarView.height
@@ -2712,9 +2728,44 @@ class MainActivity : Activity() {
             row.addView(u.bodyMedium(bullet, t.onPrimaryContainer).apply { layoutParams = u.lp(w = 0, weight = 1f) })
             card.addView(row)
         }
+        if (summary.jointSources.isNotEmpty()) {
+            // সৎ কৃতিত্ব: তথ্য কোন কোন পত্রিকা থেকে মেশানো হয়েছে
+            card.addView(u.bodySmall(
+                "একই ঘটনায় ${summary.jointSources.joinToString(", ")}-এর তথ্য মিলিয়ে তৈরি।",
+                t.onPrimaryContainer).apply { layoutParams = u.lp(top = Space.md) })
+        }
         card.addView(u.bodySmall("যন্ত্রে তৈরি সামারি — মূল খবর পড়ে যাচাই করুন।", t.onPrimaryContainer)
-            .apply { layoutParams = u.lp(top = Space.md) })
+            .apply { layoutParams = u.lp(top = Space.sm) })
         return card
+    }
+
+    /** আর্টিকেলের sticky নিচের বার — scroll যেখানেই থাকুক কাজ নাগালে। */
+    fun articleActionBar(st: Story): LinearLayout {
+        val u = ui
+        val bar = u.hbox().apply {
+            background = u.glassBackground(topBar = false)
+            u.applySoftShadow(this, 4f)
+            setPadding(dp(Space.lg) + insetLeft, dp(Space.sm), dp(Space.lg) + insetRight, dp(Space.sm))
+        }
+        val saved = st.id in prefs.bookmarks
+        bar.addView(u.tonalButton(if (saved) "সংরক্ষিত" else "সংরক্ষণ",
+            if (saved) "bookmarkFilled" else "bookmark") {
+            val added = prefs.toggleBookmark(st.id); render()
+            snackbar(if (added) "সংরক্ষিত হয়েছে" else "সংরক্ষণ থেকে সরানো হয়েছে", "ফিরিয়ে আনুন") {
+                prefs.toggleBookmark(st.id); render()
+            }
+        }.apply { layoutParams = u.lp(w = 0, weight = 1f, end = Space.sm) })
+        bar.addView(u.tonalButton("শেয়ার", "share") { shareStory(st) }
+            .apply { layoutParams = u.lp(w = 0, weight = 1f, end = Space.sm) })
+        val cluster = NewsLogic.clusterForStory(feed, st.id)
+        if (cluster != null) {
+            bar.addView(u.tonalButton("তুলনা", "compare") { go(Screen.Compare(cluster.id)) }
+                .apply { layoutParams = u.lp(w = 0, weight = 1f) })
+        } else if (!st.own) {
+            bar.addView(u.filledButton("পুরো খবর", "newspaper") { openInApp(st.url, st.sourceName) }
+                .apply { layoutParams = u.lp(w = 0, weight = 1f) })
+        }
+        return bar
     }
 
     // ---------- Article ----------
@@ -2728,6 +2779,20 @@ class MainActivity : Activity() {
             col.addView(u.emptyState("newspaper", "খবরটি পাওয়া যায়নি", "খবরটি হয়তো সরিয়ে ফেলা হয়েছে।",
                 "হোমে যান") { goTab("home") })
             return col
+        }
+        // আর্টিকেল খুললে একবার detail টানা: যৌথ সামারি, সম্পর্কিত খবর,
+        // নিজের পুরো লেখা — home-এর slim তথ্যের চেয়ে পূর্ণ (v1.5.0)
+        val detailKey = "story:" + st.id
+        if (Api.isConfigured() && detailKey !in fetchedKeys) {
+            fetchedKeys += detailKey
+            thread {
+                val detail = Api.fetchStoryDetail(st.id)
+                if (detail.isNotEmpty()) runOnUiThread {
+                    mergeStories(detail)
+                    val cur = stack.lastOrNull()
+                    if (cur is Screen.Article && cur.storyId == st.id) render()
+                }
+            }
         }
         val meta = u.hbox()
         meta.addView(u.sourceChip(st.sourceName, st.sourceId))
@@ -2775,18 +2840,6 @@ class MainActivity : Activity() {
             // Native reader — নিজের সাইটের পুরো লেখা; home feed-এ body থাকে না,
             // তাই /api/story/:id থেকে টেনে আনা হয় (একবারই)।
             if (st.bodyText.isEmpty()) {
-                val key = "story:" + st.id
-                if (key !in fetchedKeys) {
-                    fetchedKeys += key
-                    thread {
-                        val full = Api.fetchStory(st.id)
-                        if (full != null && full.bodyText.isNotEmpty()) runOnUiThread {
-                            mergeStories(listOf(full))
-                            val cur = stack.lastOrNull()
-                            if (cur is Screen.Article && cur.storyId == st.id) render()
-                        }
-                    }
-                }
                 col.addView(u.bodyMedium("পুরো লেখা লোড হচ্ছে…", t.onSurfaceVariant)
                     .apply { layoutParams = u.lp(bottom = Space.md) })
             }

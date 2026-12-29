@@ -1,4 +1,4 @@
-# খবরপাতা — v1.4.0 (deploy live, Google login চালু)
+# খবরপাতা — v1.5.0 (deploy live, Google login চালু)
 
 অল-ইন-ওয়ান বাংলা নিউজ অ্যাপ। Easin prototype v3 অনুমোদন করেছেন ২৯ ডিসেম্বর ২০২৬।
 তাঁর নিজের সার্ভার/VPS/domain/payment card নেই — পুরো নকশা ফ্রি serverless।
@@ -18,7 +18,7 @@
   (Play Services Auth + Firebase Auth REST যাচাই); FCM push এখনো বাকি।
 - **Android:** native Kotlin (Flutter নয়), Views; UI নিজস্ব, শুধু Google login-এর জন্য
   play-services-auth dependency (manual build-এ `android/tools/fetch-deps.py` আনে)।
-  Version **1.4.0 (versionCode 6)**, APK ~৩.০MB (Bornomala ফন্ট + login libraryসহ)।
+  Version **1.5.0 (versionCode 7)**, APK ~৩.০MB (Bornomala ফন্ট + login libraryসহ)।
 - **খবরের নিয়ম:** বাইরের পত্রিকা headline + অটো সামারি + source + মূল লিংক; পুরো লেখা কপি নয়।
   "পুরো খবর পড়ুন" চাপলে মূল পত্রিকার আসল পাতা অ্যাপের ভিতরে in-app browser-এ অপরিবর্তিত খোলে।
   নিজের তিন সাইট (দরকারপাতা, প্রত্নালাপ, আমদানি রপ্তানি) native reader-এ পুরো।

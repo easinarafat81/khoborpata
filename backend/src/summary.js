@@ -20,6 +20,15 @@ export const AI_SUMMARY_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 // এক cron invocation / এক admin "all" regenerate-এ সর্বোচ্চ AI call —
 // neurons বাঁচাতে; বাকিগুলো extractive।
 export const AI_MAX_CALLS_PER_RUN = 5;
+// দৈনিক কঠোর সীমা (v1.5.0): শুধু per-run সীমায় দিনে ৯৬ cron × ৫ =
+// ৪৮০ call হতে পারত। মডেলের দর (Cloudflare docs, ২৯ ডিসেম্বর ২০২৬
+// যাচাই): input ২৬,৬৬৮ + output ২,০৪,৮০৫ neurons/১০ লাখ token।
+// আমাদের এক call ~১,০০০ input + ~৪০০ output token ≈ ১১০ neurons;
+// দিনে ৬০ call ≈ ৬,৬০০ neurons — ফ্রি ১০,০০০/দিনের ভেতরে নিরাপদ।
+// গণনা D1 meta-তে (ai_calls_<UTC তারিখ>), worker + admin দুটো পথেই।
+export const AI_MAX_CALLS_PER_DAY = 60;
+export const aiCallDayKey = (now = new Date()) =>
+  `ai_calls_${now.toISOString().slice(0, 10)}`;
 
 const STOPWORDS = new Set([
   "করে", "করেন", "করা", "করতে", "করেছে", "করেছেন", "হলো", "হয়েছে", "হয়েছেন", "হবে",
@@ -357,8 +366,24 @@ export function summarizeCluster(cluster, storiesById) {
     for (const w of new Set(contentWords(`${s.title} ${text}`)))
       crossSource.set(w, (crossSource.get(w) || 0) + 1);
   }
+  // summary-হীন পত্রিকা (ঢাকা পোস্ট/যুগান্তর/TBS) cluster-এ থাকলে তাদের
+  // headline-ই একমাত্র তথ্য — যৌথ সামারি খালি না রেখে আলাদা আলাদা
+  // headline বাক্য হিসেবে যোগ হয় (বানানো তথ্য নয়, পত্রিকার নিজের
+  // শিরোনাম; কোন পত্রিকা থেকে তা sources-এ থাকে)। তথ্য যথেষ্ট থাকলে
+  // headline যোগ হয় না — পুনরাবৃত্তি এড়াতে।
+  const sentenceCount = splitSentences(parts.join(" ")).length;
+  if (sentenceCount < 3) {
+    const seenTitles = new Set();
+    for (const s of members) {
+      const t = String(s.title || "").trim();
+      if (!t || t === String(cluster.title || "").trim() || seenTitles.has(t)) continue;
+      seenTitles.add(t);
+      parts.push(/[।?!…]$/.test(t) ? t : t + "।");
+    }
+  }
   const joined = parts.join(" ");
   const summary = summarizeText({ title: cluster.title, text: joined, crossSource });
+  summary.sources = [...new Set(members.map((s) => s.sourceName).filter(Boolean))];
   // sitemap পত্রিকার summary থাকে না — তারা cluster-এ থাকলেই যৌথ সামারি
   // limited নয়। অন্তত ২ পত্রিকার লেখা থেকে যথেষ্ট বাক্য এলে পূর্ণ সামারি;
   // মাত্র ১ পত্রিকার তথ্য হলে সেটা যৌথ নয়, limited।
@@ -377,6 +402,54 @@ export function ensureClusterSummary(cluster, storiesById) {
   return cluster ? cluster.autoSummary : null;
 }
 
+/**
+ * v1.5.0: বাইরের খবরের নিজের summary না থাকলে/পাতলা হলে একই ঘটনার
+ * অন্য পত্রিকার তথ্য মিলিয়ে সামারি পূর্ণ করা। নিয়ম সৎ: শুধু cluster
+ * সদস্যদের feed summary/headline থেকে বাক্য, কোন পত্রিকা থেকে তথ্য
+ * এলো তা jointSources-এ, বানানো তথ্য নয়। নিজের সাইটে কখনো নয়
+ * (পুরো লেখাই আছে), পূর্ণ সামারি থাকলেও নয়।
+ */
+export function enrichStorySummary(story, cluster, storiesById) {
+  const base = ensureStorySummary(story);
+  if (!story || story.own || !cluster || !base) return base;
+  const baseCount = splitSentences(base.text).length + (base.bullets || []).length;
+  if (!base.limited && baseCount >= 4) return base;
+  const joint = ensureClusterSummary(cluster, storiesById);
+  if (!joint || (!joint.text && !(joint.bullets || []).length)) return base;
+  const headline = new Set(contentWords(story.title));
+  const existing = [base.text, ...(base.bullets || [])].filter(Boolean);
+  const existingTokens = existing.map((t) => new Set(contentWords(t)));
+  const candidates = [
+    ...splitSentences(joint.text),
+    ...(joint.bullets || []),
+  ].filter((s) => {
+    const tokens = new Set(contentWords(s));
+    if (!tokens.size) return false;
+    // নিজের headline-এর পুনরাবৃত্তি নয়
+    if (headline.size && containment(tokens, headline) >= 0.8 &&
+      s.length <= String(story.title).length * 1.5) return false;
+    return !existingTokens.some((t) => containment(tokens, t) >= 0.75);
+  });
+  if (!candidates.length) return base;
+  const text = base.text || candidates.shift();
+  const bullets = [...(base.bullets || [])];
+  for (const c of candidates) {
+    if (bullets.length >= 5) break;
+    if (c !== text) bullets.push(c);
+  }
+  const total = splitSentences(text).length + bullets.length;
+  return {
+    text,
+    bullets,
+    // যৌথ তথ্যেও ৩ বাক্যের কম হলে সৎ "সীমিত তথ্য" নির্দেশ থাকেই
+    limited: total < 3,
+    method: `${base.method || "extractive"}+cluster`,
+    jointSources: joint.sources ||
+      [...new Set((cluster.storyIds || [])
+        .map((id) => storiesById.get(id)?.sourceName).filter(Boolean))],
+  };
+}
+
 /** ইনপুট বদলালে সামারি আবার তৈরি — hash মিললে cache-এরটাই থাকে। */
 export function summaryHash(str) {
   let h1 = 0x811c9dc5, h2 = 0x01000193;
@@ -390,7 +463,8 @@ export function summaryHash(str) {
 // সামারি algorithm বদলালে version বাড়াতে হবে — hash বদলে গেলে পরের
 // ingestion-এ D1-র পুরোনো cache সামারি নতুন নিয়মে আবার তৈরি হয়।
 // v3: limited-এর সংজ্ঞা বদল (audit #৪২) + stemmer-এ ক্রিয়া/ইংরেজি রূপভেদ
-export const SUMMARY_VERSION = 3;
+// v4: cluster যৌথ সামারি দিয়ে summary-হীন খবর পূর্ণ করা (v1.5.0)
+export const SUMMARY_VERSION = 4;
 export const storySummaryHash = (story, inputOverride = null) =>
   summaryHash(`v${SUMMARY_VERSION}\n${story ? story.title : ""}\n${inputOverride != null ? inputOverride : storySummaryInput(story)}`);
 
@@ -417,7 +491,7 @@ export async function summarizeWithAI(env, { title = "", text = "", own = false 
           "তুমি বাংলা নিউজ সামারি লেখো। শুধু দেওয়া লেখার তথ্য ব্যবহার করবে, নতুন তথ্য/সংখ্যা/নাম যোগ করবে না। সংখ্যা, নাম, তারিখ হুবহু রাখবে। শুধু JSON দেবে: {\"text\":\"২-৩ লাইনের সামারি\",\"bullets\":[\"মূল পয়েন্ট\",...]} — bullets ৩-৫টি।" },
         { role: "user", content: `শিরোনাম: ${title}\n\nলেখা:\n${source}` },
       ],
-      max_tokens: 600,
+      max_tokens: 450, // output token-ই neurons-এর বড় অংশ — সীমা কড়া
       temperature: 0.2,
     });
     raw = res && (res.response || res.choices?.[0]?.message?.content || "");

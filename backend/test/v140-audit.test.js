@@ -382,7 +382,7 @@ test("নতুন: schema/worker-এ পুরোনো লেখা নেই,
   assert.ok(!read("../src/worker.js").includes("deploy করা হয়নি"));
   assert.ok(!read("../wrangler.toml").includes("[[kv_namespaces]]"));
   const pkg = JSON.parse(read("../package.json"));
-  assert.equal(pkg.version, "1.4.0");
+  assert.equal(pkg.version, "1.5.0");
 });
 
 test("নতুন: য় precomposed রূপেও stem/জেলা-রক্ষা কাজ করে (NFC)", () => {

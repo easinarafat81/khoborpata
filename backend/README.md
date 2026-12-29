@@ -1,4 +1,4 @@
-# খবরপাতা Backend (v1.4.0)
+# খবরপাতা Backend (v1.5.0)
 
 অল-ইন-ওয়ান বাংলা নিউজ অ্যাপের backend: RSS/Atom + Google News sitemap ingestion,
 normalize, duplicate বাদ, একই ঘটনার cluster, JSON API, admin panel।
@@ -7,7 +7,7 @@ normalize, duplicate বাদ, একই ঘটনার cluster, JSON API, adm
 D1 `khoborpata-db`, ১৫ মিনিটের cron ingestion চলছে। অ্যাপের শেষ প্রকাশিত
 সংস্করণ v1.3.0 / versionCode 5; live update manifest-এ আগের প্রকাশিত
 1.2.1 / code 4 আছে (নতুন APK প্রকাশে admin API দিয়ে বদলাতে হবে)।
-Backend code v1.4.0 (audit #৩৩/#৩৪/#৪২ + পূর্ণ audit-এর ঠিক) — **এই
+Backend code v1.5.0 (audit #৩৩/#৩৪/#৪২ + পূর্ণ audit-এর ঠিক) — **এই
 বদলগুলো এখনো deploy হয়নি**, deploy না করা পর্যন্ত live-এ আগের code-ই
 চলছে। বাইরের dependency নেই (Node 18+ / Cloudflare Workers)।
 

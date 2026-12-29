@@ -243,6 +243,14 @@ object Api {
         } catch (e: Exception) { null }
     }
 
+    /** আর্টিকেল detail-এর সব খবর (মূল + sameEvent + related) — background thread। */
+    fun fetchStoryDetail(id: String): List<Story> {
+        if (id.isBlank()) return emptyList()
+        val body = getText("/api/story/" + java.net.URLEncoder.encode(id, "UTF-8"))?.body
+            ?: return emptyList()
+        return try { FeedParser.parse(body).stories } catch (e: Exception) { emptyList() }
+    }
+
     /** তালিকা route (/api/latest, /api/search) থেকে খবর — background thread। */
     fun fetchStories(path: String): List<Story> {
         if (!path.startsWith("/api/")) return emptyList()

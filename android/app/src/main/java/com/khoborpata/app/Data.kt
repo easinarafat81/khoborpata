@@ -22,7 +22,11 @@ data class Source(
 )
 
 /** অটোমেটিক সামারি: "এক নজরে" লেখা + bullet; limited = সীমিত তথ্যের ভিত্তিতে */
-data class AutoSummary(val text: String, val bullets: List<String>, val limited: Boolean, val method: String)
+data class AutoSummary(
+    val text: String, val bullets: List<String>, val limited: Boolean, val method: String,
+    // যৌথ সামারি হলে কোন কোন পত্রিকার তথ্য মেশানো হয়েছে (v1.5.0)
+    val jointSources: List<String> = emptyList()
+)
 data class Story(
     val id: String, val sourceId: String, val sourceName: String, val title: String,
     val summary: String, val imageUrl: String, val url: String, val publishedAt: String,
@@ -118,7 +122,14 @@ object FeedParser {
             if (b.isNotEmpty()) bullets += b
         }
         if (text.isBlank() && bullets.isEmpty()) return null
-        return AutoSummary(text, bullets, a.optBoolean("limited", false), a.optString("method", "extractive"))
+        val joint = mutableListOf<String>()
+        val ja = a.optJSONArray("jointSources")
+        if (ja != null) for (i in 0 until ja.length()) {
+            val n = ja.optString(i).trim()
+            if (n.isNotEmpty()) joint += n
+        }
+        return AutoSummary(text, bullets, a.optBoolean("limited", false),
+            a.optString("method", "extractive"), joint)
     }
 
     /** একটা source object; health nested (`health:{...}`) বা flat — দুটোই চলবে। */
@@ -197,9 +208,12 @@ object FeedParser {
         // সেটাও মেনে নেওয়া হয়, নইলে সফল response-ও ফেলে দিয়ে "অফলাইন" দেখাত।
         // /api/story/:id দেয় {story:{...}} — সেটাও এখানেই খোলা হয় (আগে Api
         // পুরো wrapper-টাকেই story ভেবে id/bodyText খালি পেত, own লেখা আসত না)।
+        // /api/story-র sameEvent/related-ও story হিসেবে আসে — আর্টিকেল
+        // পাতায় সম্পর্কিত খবর backend থেকেই (শুধু home উপসেট নয়)
         val storyArrays = listOfNotNull(
+            o.optJSONObject("story")?.let { JSONArray().put(it) },
             o.optJSONArray("stories"), o.optJSONArray("latest"), o.optJSONArray("ownLatest"),
-            o.optJSONObject("story")?.let { JSONArray().put(it) })
+            o.optJSONArray("sameEvent"), o.optJSONArray("related"))
         val seenIds = mutableSetOf<String>()
         for (ta in storyArrays) for (i in 0 until ta.length()) {
             val s = ta.optJSONObject(i) ?: continue

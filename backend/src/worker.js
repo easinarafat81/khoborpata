@@ -4,7 +4,7 @@ import { LIMITS, SOURCES } from "./config.js";
 import { handleRequest, isLightRequest } from "./app.js";
 import { currentShard, ingestSources, shardSources } from "./ingest.js";
 import { buildClusters } from "./normalize.js";
-import { AI_MAX_CALLS_PER_RUN, summarizeStorySmart } from "./summary.js";
+import { AI_MAX_CALLS_PER_DAY, AI_MAX_CALLS_PER_RUN, aiCallDayKey, summarizeStorySmart } from "./summary.js";
 import { d1Store, loadStateFromD1, saveIngestionToD1 } from "./store.js";
 
 export default {
@@ -36,7 +36,12 @@ export default {
       // বদলালে ingestion-এর নতুন extractive বসে। Toggle ON + AI binding থাকলে
       // বদলানো/নতুন খবরে সীমিত সংখ্যায় AI চেষ্টা, ব্যর্থ হলে extractive-ই থাকে।
       const existing = new Map(state.stories.map((s) => [s.id, s]));
-      let aiBudget = state.aiSummary && env.AI ? AI_MAX_CALLS_PER_RUN : 0;
+      // দৈনিক সীমা: per-run ৫ হলেও দিনে AI_MAX_CALLS_PER_DAY-এর বেশি নয়
+      const aiDay = aiCallDayKey().slice(9);
+      const aiUsedToday = state.aiCalls && state.aiCalls.day === aiDay ? state.aiCalls.count : 0;
+      let aiBudget = state.aiSummary && env.AI
+        ? Math.min(AI_MAX_CALLS_PER_RUN, Math.max(0, AI_MAX_CALLS_PER_DAY - aiUsedToday)) : 0;
+      const aiBudgetStart = aiBudget;
       for (const s of stories) {
         const prev = existing.get(s.id);
         if (prev && prev.autoSummary && prev.summaryHash && prev.summaryHash === s.summaryHash) {
@@ -69,7 +74,9 @@ export default {
       }
       merged.sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));
       const clusters = buildClusters(merged.slice(0, LIMITS.clusterMaxStories));
-      await saveIngestionToD1(env.DB, stories, health, clusters);
+      const aiCallsMade = aiBudgetStart - aiBudget;
+      await saveIngestionToD1(env.DB, stories, health, clusters,
+        aiCallsMade > 0 ? { day: aiDay, count: aiUsedToday + aiCallsMade } : null);
     })());
   },
 };

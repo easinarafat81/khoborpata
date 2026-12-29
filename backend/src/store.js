@@ -10,6 +10,7 @@ export function emptyState() {
     breakingPinId: null,
     categoryMappings: {},
     aiSummary: false, // Workers AI সামারি toggle — default off
+    aiCalls: { day: "", count: 0 }, // দৈনিক AI call গণনা (v1.5.0 quota রক্ষা)
     // App update manifest — default-এ apkUrl null = update নেই (config.js)
     appUpdate: { ...DEFAULT_APP_UPDATE },
     lastIngestionAt: null, // স্পষ্ট মান থাকলে; নইলে health থেকে হিসাব (app.js)
@@ -64,6 +65,8 @@ export async function loadStateFromD1(db) {
       } catch { /* ভাঙা মান — খালি mapping-ই থাকে */ }
     }
     if (row.key === "ai_summary") state.aiSummary = row.value === "1";
+    if (row.key.startsWith("ai_calls_"))
+      state.aiCalls = { day: row.key.slice(9), count: parseInt(row.value, 10) || 0 };
     if (row.key === "app_update") {
       try {
         const r = normalizeAppUpdate(JSON.parse(row.value));
@@ -130,6 +133,9 @@ export function d1Store(db) {
       if (change.type === "ai-summary-toggle")
         stmts.push(db.prepare("INSERT INTO meta(key,value) VALUES('ai_summary',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
           .bind(change.enabled ? "1" : "0"));
+      if (change.aiCalls)
+        stmts.push(db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .bind(`ai_calls_${change.aiCalls.day}`, String(change.aiCalls.count)));
       if (change.type === "summary-regenerate") {
         for (const id of change.storyIds || []) {
           const s = state.stories.find((x) => x.id === id);
@@ -159,8 +165,11 @@ export function d1Store(db) {
   };
 }
 
-export async function saveIngestionToD1(db, stories, healthList, clusters) {
+export async function saveIngestionToD1(db, stories, healthList, clusters, aiCalls = null) {
   const stmts = [];
+  if (aiCalls)
+    stmts.push(db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(`ai_calls_${aiCalls.day}`, String(aiCalls.count)));
   for (const s of stories) {
     // auto_summary cache: খবর update হলে ingestion-এ নতুন সামারি তৈরি হয়ে এখানে বসে;
     // hash মিললে worker আগের cache-ই রেখে দেয় (worker.js), তাই অযথা বদল হয় না।
